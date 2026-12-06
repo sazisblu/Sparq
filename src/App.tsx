@@ -38,6 +38,10 @@ import type { Session } from '@supabase/supabase-js';
 import { supabase } from './lib/supabase';
 import { TabbyLoader } from './TabbyLoader';
 import { SparkyGuideAnimation, type SparkyGuideMode } from './SparkyGuideAnimation';
+import { RoyalCrownAnimation } from './RoyalCrownAnimation';
+import { ZombieCrownAnimation } from './ZombieCrownAnimation';
+import { PfpRingAnimation } from './PfpRingAnimation';
+import { XpBarSparkAnimation } from './XpBarSparkAnimation';
 
 function SparqLogo({ className = '' }: { className?: string }) {
   return <img className={`sparq-logo ${className}`} src="/sparq-logo.jpg" alt="Sparq" />;
@@ -105,9 +109,18 @@ type ScoreEntry = {
   user_id: string;
   points: number;
 };
+type ConsistencyDayCount = {
+  good: number;
+  bad: number;
+};
 type WeeklyBonus = {
   winner_id: string;
   points: number;
+};
+type PastWeekReport = {
+  status: 'loading' | 'ready' | 'error';
+  winnerId: string | null;
+  scores: { you: number; opponent: number };
 };
 type ActionDeletionRequest = {
   id: string;
@@ -300,8 +313,13 @@ function ArenaApp({
 }) {
   const [profileOpen, setProfileOpen] = useState(false);
   const [customActionOpen, setCustomActionOpen] = useState(false);
-  const [consistencyCounts, setConsistencyCounts] = useState<Record<string, number>>({});
+  const [consistencyCounts, setConsistencyCounts] = useState<Record<string, ConsistencyDayCount>>({});
   const [weeklyBonus, setWeeklyBonus] = useState<WeeklyBonus | null>(null);
+  const [pastWeekReport, setPastWeekReport] = useState<PastWeekReport>({
+    status: 'loading',
+    winnerId: null,
+    scores: { you: 0, opponent: 0 },
+  });
   const [editingLog, setEditingLog] = useState<Log | null>(null);
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [availableActions, setAvailableActions] = useState<Action[]>(actions);
@@ -337,11 +355,8 @@ function ArenaApp({
   const weekStartOffsetMinutes = weekStart.getTimezoneOffset();
   const previousWeekStartOffsetMinutes = previousWeekStart.getTimezoneOffset();
   const consistencyStart = useMemo(() => {
-    const start = new Date(now);
-    start.setHours(0, 0, 0, 0);
-    start.setDate(start.getDate() - 41);
-    return start;
-  }, [now.toDateString()]);
+    return new Date(now.getFullYear(), now.getMonth() - 11, 1);
+  }, [now.getFullYear(), now.getMonth()]);
   const consistencyStartIso = consistencyStart.toISOString();
   const todayKey = getLocalDateKey(now);
 
@@ -548,7 +563,12 @@ function ArenaApp({
   useEffect(() => {
     let active = true;
     setWeeklyBonus(null);
-    const loadWeeklyBonus = async () => {
+    setPastWeekReport({
+      status: 'loading',
+      winnerId: null,
+      scores: { you: 0, opponent: 0 },
+    });
+    const loadWeeklyResults = async () => {
       try {
         const { data, error } = await supabase.rpc('award_weekly_duel_bonus', {
           p_week_start: weekStartDate,
@@ -562,42 +582,115 @@ function ArenaApp({
         if (error) {
           console.error('Weekly winner bonus load failed:', error);
           setToast(`Could not load weekly winner bonus: ${error.message}`);
+          setPastWeekReport({ status: 'error', winnerId: null, scores: { you: 0, opponent: 0 } });
           return;
         }
-        setWeeklyBonus(Array.isArray(data) ? data[0] ?? null : null);
+        const currentWeekBonus = Array.isArray(data) ? data[0] ?? null : null;
+        setWeeklyBonus(currentWeekBonus);
+
+        const previousWeekActivities: { user_id: string; points: number }[] = [];
+        for (let offset = 0; ; offset += 1000) {
+          const { data: activityPage, error: activityError } = await supabase.from('activity_logs')
+            .select('user_id, points')
+            .gte('logged_at', previousWeekStartIso)
+            .lt('logged_at', weekStartIso)
+            .order('logged_at', { ascending: true })
+            .range(offset, offset + 999);
+          if (!active) return;
+          if (activityError) {
+            console.error('Past week XP load failed:', activityError);
+            setToast(`Could not load past week XP: ${activityError.message}`);
+            setPastWeekReport({ status: 'error', winnerId: null, scores: { you: 0, opponent: 0 } });
+            return;
+          }
+          const page = activityPage ?? [];
+          previousWeekActivities.push(...page);
+          if (page.length < 1000) break;
+        }
+
+        const { data: previousWeekBonus, error: previousWeekBonusError } = await supabase.from('weekly_duel_bonuses')
+          .select('winner_id, points')
+          .eq('week_start', previousWeekStartDate)
+          .maybeSingle();
+        if (!active) return;
+        if (previousWeekBonusError) {
+          console.error('Past week bonus load failed:', previousWeekBonusError);
+          setToast(`Could not load past week bonus: ${previousWeekBonusError.message}`);
+          setPastWeekReport({ status: 'error', winnerId: null, scores: { you: 0, opponent: 0 } });
+          return;
+        }
+
+        const scores = previousWeekActivities.reduce(
+          (totals, entry) => {
+            if (entry.user_id === session.user.id) totals.you += entry.points;
+            else totals.opponent += entry.points;
+            return totals;
+          },
+          { you: 0, opponent: 0 },
+        );
+        if (previousWeekBonus) {
+          if (previousWeekBonus.winner_id === session.user.id) scores.you += previousWeekBonus.points;
+          else scores.opponent += previousWeekBonus.points;
+        }
+        setPastWeekReport({
+          status: 'ready',
+          winnerId: currentWeekBonus?.winner_id ?? null,
+          scores,
+        });
       } catch (error: unknown) {
         if (!active) return;
-        console.error('Weekly winner bonus load failed:', error);
-        setToast(`Could not load weekly winner bonus: ${error instanceof Error ? error.message : String(error)}`);
+        console.error('Weekly results load failed:', error);
+        setToast(`Could not load weekly results: ${error instanceof Error ? error.message : String(error)}`);
+        setPastWeekReport({ status: 'error', winnerId: null, scores: { you: 0, opponent: 0 } });
       }
     };
-    void loadWeeklyBonus();
+    void loadWeeklyResults();
     return () => {
       active = false;
     };
-  }, [previousWeekStartDate, previousWeekStartIso, previousWeekStartOffsetMinutes, setToast, weekStartDate, weekStartIso, weekStartOffsetMinutes]);
+  }, [previousWeekStartDate, previousWeekStartIso, previousWeekStartOffsetMinutes, session.user.id, setToast, weekStartDate, weekStartIso, weekStartOffsetMinutes]);
 
   useEffect(() => {
     let active = true;
-    supabase.from('activity_logs')
-      .select('logged_at')
-      .eq('user_id', session.user.id)
-      .gt('points', 0)
-      .gte('logged_at', consistencyStartIso)
-      .then(({ data, error }) => {
-        if (!active) return;
-        if (error) {
-          console.error('Consistency map load failed:', error);
-          setToast(`Could not load consistency map: ${error.message}`);
-          return;
+    const loadConsistency = async () => {
+      const activities: { logged_at: string; points: number }[] = [];
+      try {
+        for (let offset = 0; ; offset += 1000) {
+          const { data, error } = await supabase.from('activity_logs')
+            .select('logged_at, points')
+            .eq('user_id', session.user.id)
+            .gte('logged_at', consistencyStartIso)
+            .order('logged_at', { ascending: true })
+            .range(offset, offset + 999);
+          if (!active) return;
+          if (error) {
+            console.error('Consistency map load failed:', error);
+            setToast(`Could not load consistency map: ${error.message}`);
+            return;
+          }
+          const page = data ?? [];
+          activities.push(...page);
+          if (page.length < 1000) break;
         }
-        const counts: Record<string, number> = {};
-        (data ?? []).forEach((entry) => {
-          const dateKey = getLocalDateKey(new Date(entry.logged_at));
-          counts[dateKey] = (counts[dateKey] ?? 0) + 1;
+        if (!active) return;
+        const counts: Record<string, ConsistencyDayCount> = {};
+        activities.forEach(({ logged_at, points }) => {
+          if (points === 0) return;
+          const dateKey = getLocalDateKey(new Date(logged_at));
+          const current = counts[dateKey] ?? { good: 0, bad: 0 };
+          counts[dateKey] = {
+            good: current.good + (points > 0 ? 1 : 0),
+            bad: current.bad + (points < 0 ? 1 : 0),
+          };
         });
         setConsistencyCounts(counts);
-      });
+      } catch (error: unknown) {
+        if (!active) return;
+        console.error('Consistency map load failed:', error);
+        setToast(`Could not load consistency map: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
+    void loadConsistency();
     return () => {
       active = false;
     };
@@ -962,9 +1055,18 @@ function ArenaApp({
     setScoreEntries((current) => current.some((entry) => entry.id === data.id)
       ? current
       : [...current, { id: data.id, user_id: data.user_id, points: data.points }]);
-    if (data.points > 0) {
+    if (data.points !== 0) {
       const dateKey = getLocalDateKey(new Date(data.logged_at));
-      setConsistencyCounts((current) => ({ ...current, [dateKey]: (current[dateKey] ?? 0) + 1 }));
+      setConsistencyCounts((current) => {
+        const day = current[dateKey] ?? { good: 0, bad: 0 };
+        return {
+          ...current,
+          [dateKey]: {
+            good: day.good + (data.points > 0 ? 1 : 0),
+            bad: day.bad + (data.points < 0 ? 1 : 0),
+          },
+        };
+      });
     }
     setDrawer({ action, logId: data.id });
     void sendPushNotification(opponent?.id, 'log', `${ownName} logged an activity`, `${action.title} · ${action.points > 0 ? '+' : ''}${action.points} XP`, data.id, profile?.avatarUrl);
@@ -1187,16 +1289,20 @@ function ArenaApp({
     }
     setLogs((current) => current.filter((log) => log.id !== logId));
     setScoreEntries((current) => current.filter((entry) => entry.id !== logId));
-    if (row.points > 0) {
+    if (row.points !== 0) {
       const dateKey = getLocalDateKey(new Date(row.logged_at));
       setConsistencyCounts((current) => {
-        const nextCount = Math.max(0, (current[dateKey] ?? 0) - 1);
-        if (nextCount === 0) {
+        const day = current[dateKey] ?? { good: 0, bad: 0 };
+        const nextDay = {
+          good: Math.max(0, day.good - (row.points > 0 ? 1 : 0)),
+          bad: Math.max(0, day.bad - (row.points < 0 ? 1 : 0)),
+        };
+        if (nextDay.good === 0 && nextDay.bad === 0) {
           const next = { ...current };
           delete next[dateKey];
           return next;
         }
-        return { ...current, [dateKey]: nextCount };
+        return { ...current, [dateKey]: nextDay };
       });
     }
     if (row.proof_image_path) {
@@ -1290,7 +1396,7 @@ function ArenaApp({
 
         {activeNav === 'Sparq' && <ArenaView actions={availableActions} logs={logs} logsLoading={logsLoading} scores={scores} lead={lead} youWidth={youWidth} stake={stake} now={now} ownName={ownName} opponentName={opponentName} ownAvatarUrl={profile?.avatarUrl} opponentAvatarUrl={opponent?.avatarUrl} ownHasBonus={weeklyBonus?.winner_id === session.user.id} opponentHasBonus={Boolean(weeklyBonus && weeklyBonus.winner_id !== session.user.id)} pendingDeletionIds={pendingDeletionIds} onLog={logAction} onOpenCustom={() => setCustomActionOpen(true)} onRequestCustomActionDeletion={requestCustomActionDeletion} onEditStake={() => setStakeOpen(true)} onViewFeed={() => setActiveNav('Shared feed')} />}
         {activeNav === 'Shared feed' && <FeedView logs={logs} logsLoading={logsLoading} onReaction={reactToLog} onComment={commentOnLog} onEdit={(log) => setEditingLog(log)} />}
-        {activeNav === 'Zombie autopsy' && <StatsView logs={logs} scores={scores} ownName={ownName} opponentName={opponentName} ownAvatarUrl={profile?.avatarUrl} opponentAvatarUrl={opponent?.avatarUrl} consistencyCounts={consistencyCounts} todayKey={todayKey} ownHasBonus={weeklyBonus?.winner_id === session.user.id} opponentHasBonus={Boolean(weeklyBonus && weeklyBonus.winner_id !== session.user.id)} />}
+        {activeNav === 'Zombie autopsy' && <StatsView logs={logs} report={pastWeekReport} ownUserId={session.user.id} ownName={ownName} opponentName={opponentName} ownAvatarUrl={profile?.avatarUrl} opponentAvatarUrl={opponent?.avatarUrl} consistencyCounts={consistencyCounts} todayKey={todayKey} />}
       </main>
       {drawer && <BottomDrawer key={drawer.logId} action={drawer.action} logId={drawer.logId} session={session} onUpdated={(patch) => setLogs((current) => current.map((log) => log.id === drawer.logId ? { ...log, ...patch } : log))} onDelete={deleteActivityLog} onClose={() => setDrawer(null)} />}
       {profileOpen && profile && <ProfileModal profile={profile} session={session} onSaved={(nextProfile) => { setProfile(nextProfile); setProfiles((current) => ({ ...current, [nextProfile.id]: nextProfile })); setProfileOpen(false); }} onChangePassword={() => setPasswordOpen(true)} onClose={() => setProfileOpen(false)} />}
@@ -1646,7 +1752,7 @@ function ArenaView({ actions, logs, logsLoading, scores, lead, youWidth, stake, 
   const negatives = actions.filter((action) => action.kind === 'negative');
   return <div className="arena-view">
     <section className="stake-banner"><div className="stake-copy"><span className="eyebrow">WEEKLY STAKE / ACTIVE</span><h2>{stake}</h2><p>Resets in <strong>{formatResetCountdown(now)}</strong> · Keep it clean.</p></div><div className="stake-actions"><button className="stake-edit" onClick={onEditStake}>Edit</button><div className="stake-badge"><Trophy size={18} /><span>WEEK {getIsoWeekNumber(now)}</span></div></div></section>
-    <section className="duel-card"><div className="duel-heading"><div><span className="eyebrow">THE WEEKLY DUEL</span><h2>Who is more awake?</h2></div><span className="duel-status"><span />{opponentName} IS ONLINE</span></div><div className="score-row"><div className="score-block"><span className="avatar you">{ownAvatarUrl ? <img src={ownAvatarUrl} alt="" /> : initials(ownName)}</span><div><span className="score-name">{ownName}</span><strong>{scores.you}<small> XP</small></strong>{ownHasBonus && <small className="weekly-bonus-label">+50 headstart</small>}</div></div><div className="score-center"><span>NET XP</span><strong>{lead >= 0 ? '+' : ''}{lead}</strong></div><div className="score-block right"><div><span className="score-name">{opponentName}</span><strong>{scores.opponent}<small> XP</small></strong>{opponentHasBonus && <small className="weekly-bonus-label">+50 headstart</small>}</div><span className="avatar opponent">{opponentAvatarUrl ? <img src={opponentAvatarUrl} alt="" /> : initials(opponentName)}</span></div></div><div className="tug-track"><div className="tug-you" style={{ width: youWidth }} /></div><div className="tug-labels"><span>{ownName} <b>{scores.you}</b></span><span>{opponentName} <b>{scores.opponent}</b></span></div></section>
+    <section className="duel-card"><div className="duel-heading"><div><span className="eyebrow">THE WEEKLY DUEL</span><h2>Who is more awake?</h2></div><span className="duel-status"><span />{opponentName} IS ONLINE</span></div><div className="score-row"><div className="score-block"><span className="score-avatar"><span className="avatar you">{ownAvatarUrl ? <img src={ownAvatarUrl} alt="" /> : initials(ownName)}</span></span><div><span className="score-name">{ownName}</span><strong>{scores.you}<small> XP</small></strong>{ownHasBonus && <small className="weekly-bonus-label">+50 headstart</small>}</div></div><div className="score-center"><span>NET XP</span><strong>{lead >= 0 ? '+' : ''}{lead}</strong></div><div className="score-block right"><div><span className="score-name">{opponentName}</span><strong>{scores.opponent}<small> XP</small></strong>{opponentHasBonus && <small className="weekly-bonus-label">+50 headstart</small>}</div><span className="score-avatar"><span className="avatar opponent">{opponentAvatarUrl ? <img src={opponentAvatarUrl} alt="" /> : initials(opponentName)}</span></span></div></div><div className="tug-track"><div className="tug-you" style={{ width: youWidth }}><XpBarSparkAnimation /></div></div><div className="tug-labels"><span>{ownName} <b>{scores.you}</b></span><span>{opponentName} <b>{scores.opponent}</b></span></div></section>
     <div className="action-heading"><div><span className="eyebrow">TAP TO LOG</span><h2>Make a move</h2></div><span className="action-hint"><Sparkles size={14} /> Review and confirm each log</span></div>
     <section className="action-section"><div className="action-label positive-label"><span className="label-line" />DELIBERATE ACTS <span className="xp-key">+ XP</span></div><div className="action-grid">{positives.map((action) => <ActionTile key={action.id ?? action.title} action={action} onClick={onLog} onRequestDelete={action.id ? onRequestCustomActionDeletion : undefined} deletionPending={action.id ? pendingDeletionIds.has(action.id) : false} />)}<button className="action-tile custom-tile" onClick={onOpenCustom}><span className="custom-icon"><Plus size={22} /></span><strong>Custom log</strong><small>Make your own tile</small></button></div></section>
     <section className="action-section"><div className="action-label negative-label"><span className="label-line" />ZOMBIE SLIP-UPS <span className="xp-key">- XP</span></div><div className="action-grid negative-grid">{negatives.map((action) => <ActionTile key={action.id ?? action.title} action={action} onClick={onLog} onRequestDelete={action.id ? onRequestCustomActionDeletion : undefined} deletionPending={action.id ? pendingDeletionIds.has(action.id) : false} />)}</div></section>
@@ -1712,18 +1818,52 @@ function FeedSkeleton() {
   return <>{[1, 2, 3].map((item) => <div className="feed-skeleton" key={item}><span className="skeleton skeleton-avatar" /><div className="skeleton skeleton-bubble" /></div>)}</>;
 }
 
-function StatsView({ logs, scores, ownName, opponentName, ownAvatarUrl, opponentAvatarUrl, consistencyCounts, todayKey, ownHasBonus, opponentHasBonus }: {
+function StatsView({ logs, report, ownUserId, ownName, opponentName, ownAvatarUrl, opponentAvatarUrl, consistencyCounts, todayKey }: {
   logs: Log[];
-  scores: { you: number; opponent: number };
+  report: PastWeekReport;
+  ownUserId: string;
   ownName: string;
   opponentName: string;
   ownAvatarUrl?: string;
   opponentAvatarUrl?: string;
-  consistencyCounts: Record<string, number>;
+  consistencyCounts: Record<string, ConsistencyDayCount>;
   todayKey: string;
-  ownHasBonus: boolean;
-  opponentHasBonus: boolean;
 }) {
+  const [monthFilter, setMonthFilter] = useState(todayKey.slice(0, 7));
+  const currentMonth = todayKey.slice(0, 7);
+  const monthOptions = Array.from({ length: 12 }, (_, index) => {
+    const date = new Date(Number(currentMonth.slice(0, 4)), Number(currentMonth.slice(5, 7)) - 1 - index, 1);
+    return {
+      value: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`,
+      label: date.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }),
+    };
+  });
+  const selectedMonth = monthOptions.some((option) => option.value === monthFilter) ? monthFilter : currentMonth;
+  const [year, monthNumber] = selectedMonth.split('-').map(Number);
+  const monthIndex = monthNumber - 1;
+  const monthDate = new Date(year, monthIndex, 1);
+  const monthLabel = monthDate.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+  const gradientVariants = ['sunrise', 'marigold', 'citrus', 'ember'];
+  const monthHash = [...selectedMonth].reduce((hash, character) => (hash * 31 + character.charCodeAt(0)) >>> 0, 0);
+  const monthGradient = gradientVariants[monthHash % gradientVariants.length];
+  const firstDayOffset = (monthDate.getDay() + 6) % 7;
+  const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
+  const weekCount = Math.ceil((firstDayOffset + daysInMonth) / 7);
+  const days = Array.from({ length: weekCount * 7 }, (_, index) => {
+    const dayOfMonth = index - firstDayOffset + 1;
+    if (dayOfMonth < 1 || dayOfMonth > daysInMonth) return null;
+    const date = new Date(year, monthIndex, dayOfMonth);
+    const dateKey = getLocalDateKey(date);
+    const activityCounts = consistencyCounts[dateKey] ?? { good: 0, bad: 0 };
+    return {
+      dateKey,
+      goodCount: activityCounts.good,
+      badCount: activityCounts.bad,
+      level: Math.min(activityCounts.good, 4),
+      isFuture: dateKey > todayKey,
+    };
+  });
+  const activeDays = days.filter((day) => day && !day.isFuture && day.goodCount > 0).length;
   const positiveCounts = new Map<string, number>();
   const negativeCounts = new Map<string, number>();
   logs.forEach((log) => {
@@ -1733,38 +1873,84 @@ function StatsView({ logs, scores, ownName, opponentName, ownAvatarUrl, opponent
   const topHabit = [...positiveCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'No data yet';
   const weakSpot = [...negativeCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'No slip-ups yet';
   const cleanDays = new Set(logs.filter((log) => log.points > 0 && log.loggedAt).map((log) => log.loggedAt?.slice(0, 10))).size;
-  const compareTotal = Math.abs(scores.you) + Math.abs(scores.opponent);
-  const compareWidth = compareTotal === 0 ? 50 : ((scores.you - scores.opponent + compareTotal) / (2 * compareTotal)) * 100;
-  const today = new Date(`${todayKey}T00:00:00`);
-  const days = Array.from({ length: 42 }, (_, index) => {
-    const date = new Date(today);
-    date.setDate(date.getDate() - (41 - index));
-    const dateKey = getLocalDateKey(date);
-    const count = consistencyCounts[dateKey] ?? 0;
-    return { dateKey, count, level: count >= 3 ? 'high' : count === 2 ? 'mid' : count === 1 ? 'low' : '' };
-  });
+  const reportScores = report.scores;
+  const reportReady = report.status === 'ready';
+  const ownWon = reportReady && report.winnerId === ownUserId;
+  const opponentWon = reportReady && report.winnerId !== null && !ownWon;
+  const compareTotal = Math.abs(reportScores.you) + Math.abs(reportScores.opponent);
+  const compareWidth = !reportReady || compareTotal === 0 ? '50%' : `${Math.round(((reportScores.you - reportScores.opponent + compareTotal) / (2 * compareTotal)) * 100)}%`;
   return <div className="subview">
-    <div className="subview-heading"><div><span className="eyebrow">WEEKLY REPORT</span><p>No shame. Just useful evidence.</p></div><button className="outline-btn"><RotateCcw size={15} />This week</button></div>
+    <div className="subview-heading"><span className="eyebrow">WEEKLY REPORT</span></div>
     <div className="stats-grid">
-      <section className="panel stat-feature">
-        <span className="eyebrow">NET XP COMPARISON</span>
-        <div className="big-compare">
-          <div className="stats-compare-player"><span className="avatar you">{ownAvatarUrl ? <img src={ownAvatarUrl} alt="" /> : initials(ownName)}</span><strong>{scores.you}</strong><span>{ownName}</span>{ownHasBonus && <small className="weekly-bonus-label">+50 weekly headstart</small>}</div>
-          <span>vs</span>
-          <div className="stats-compare-player"><span className="avatar opponent">{opponentAvatarUrl ? <img src={opponentAvatarUrl} alt="" /> : initials(opponentName)}</span><strong>{scores.opponent}</strong><span>{opponentName}</span>{opponentHasBonus && <small className="weekly-bonus-label">+50 weekly headstart</small>}</div>
+      <section className={`duel-card report-duel-card${ownWon ? ' winner-left' : opponentWon ? ' winner-right' : ''}`}>
+        <div className="duel-heading report-heading"><h2>Past week's Report</h2></div>
+        {report.status === 'loading' && <p className="weekly-report-note" role="status">Loading last week's results…</p>}
+        {report.status === 'error' && <p className="weekly-report-note" role="alert">Last week's results are unavailable.</p>}
+        {reportReady && report.winnerId === null && <p className="weekly-report-note">No winner was recorded for the past week.</p>}
+        <div className="score-row">
+          <div className="score-block">
+            <span className="report-avatar-stack">
+              <span className="winner-avatar weekly-record-avatar">
+                <span className="avatar you">{ownAvatarUrl ? <img src={ownAvatarUrl} alt="" /> : initials(ownName)}</span>
+                {ownWon && <RoyalCrownAnimation label={`${ownName} was last week's winner`} />}
+                {ownWon && <PfpRingAnimation kind="winner" label={`${ownName} was last week's winner`} />}
+                {reportReady && report.winnerId !== null && !ownWon && <PfpRingAnimation kind="zombie" label={`${ownName} was last week's loser`} />}
+                {reportReady && report.winnerId !== null && !ownWon && <ZombieCrownAnimation label={`${ownName} was last week's zombie`} />}
+              </span>
+              {ownWon && <small className="weekly-result-title">Mindful Lord</small>}
+              {reportReady && report.winnerId !== null && !ownWon && <small className="weekly-result-title zombie-result-title">Distracted Zombie</small>}
+            </span>
+            <div><span className="score-name">{ownName}</span><strong>{reportReady ? reportScores.you : '—'}<small> XP</small></strong></div>
+          </div>
+          <div className="score-center"><span>XP DIFFERENCE</span><strong>{reportReady ? `${reportScores.you - reportScores.opponent >= 0 ? '+' : ''}${reportScores.you - reportScores.opponent}` : '—'}</strong></div>
+          <div className="score-block right">
+            <div><span className="score-name">{opponentName}</span><strong>{reportReady ? reportScores.opponent : '—'}<small> XP</small></strong></div>
+            <span className="report-avatar-stack">
+              <span className="winner-avatar weekly-record-avatar">
+                <span className="avatar opponent">{opponentAvatarUrl ? <img src={opponentAvatarUrl} alt="" /> : initials(opponentName)}</span>
+                {opponentWon && <RoyalCrownAnimation label={`${opponentName} was last week's winner`} />}
+                {opponentWon && <PfpRingAnimation kind="winner" label={`${opponentName} was last week's winner`} />}
+                {reportReady && report.winnerId !== null && opponentWon === false && <PfpRingAnimation kind="zombie" label={`${opponentName} was last week's loser`} />}
+                {reportReady && report.winnerId !== null && opponentWon === false && <ZombieCrownAnimation label={`${opponentName} was last week's zombie`} />}
+              </span>
+              {opponentWon && <small className="weekly-result-title">Mindful Lord</small>}
+              {reportReady && report.winnerId !== null && opponentWon === false && <small className="weekly-result-title zombie-result-title">Distracted Zombie</small>}
+            </span>
+          </div>
         </div>
-        <div className="compare-bar"><span style={{ width: `${compareWidth}%` }} /></div>
+        <div className="tug-track"><div className="tug-you" style={{ width: compareWidth }}><XpBarSparkAnimation /></div></div>
+        <div className="tug-labels"><span>{ownName} <b>{reportReady ? reportScores.you : '—'}</b></span><span>{opponentName} <b>{reportReady ? reportScores.opponent : '—'}</b></span></div>
       </section>
-      <section className="panel metric-card"><span className="metric-icon green"><Shield size={18} /></span><span className="eyebrow">CLEAN DAYS</span><strong>{cleanDays}</strong><p>Based on your logged activity</p></section>
-      <section className="panel metric-card"><span className="metric-icon amber"><Skull size={18} /></span><span className="eyebrow">ZOMBIE WEAKNESS</span><strong>{weakSpot}</strong><p>Most frequent slip-up</p></section>
+      <section className="panel metric-card clean-days-card">
+        <span className="metric-icon green"><Shield size={27} /></span>
+        <div className="metric-copy"><span className="eyebrow">CLEAN DAYS</span><strong>{cleanDays}</strong><p>Based on your logged activity</p></div>
+      </section>
+      <section className="panel metric-card zombie-weakness-card">
+        <span className="metric-icon amber"><Skull size={27} /></span>
+        <div className="metric-copy"><span className="eyebrow">ZOMBIE WEAKNESS</span><strong>{weakSpot}</strong><p>Most frequent slip-up</p></div>
+      </section>
       <section className="panel heatmap-card">
-        <span className="eyebrow">CONSISTENCY MAP</span>
-        <p className="consistency-explainer">Each square is a day from the past six weeks. More color means more deliberate actions logged.</p>
-        <div className="heatmap" role="img" aria-label="Daily positive activity count over the last six weeks">
-          {days.map(({ dateKey, count, level }) => <i key={dateKey} className={level} title={`${dateKey}: ${count} deliberate ${count === 1 ? 'action' : 'actions'}`} />)}
+        <div className="heatmap-header">
+          <div><span className="eyebrow">CONSISTENCY MAP</span></div>
+          <select className="heatmap-month-select" aria-label="Select consistency map month" value={selectedMonth} onChange={(event) => setMonthFilter(event.target.value)}>
+            {monthOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+          </select>
         </div>
-        <div className="heatmap-label"><span>Less</span><span>More deliberate</span></div>
-        <div className="heatmap-top-habit">Most logged positive action: <strong>{topHabit}</strong></div>
+        <div className="heatmap-content">
+          <div className="heatmap-calendar">
+            <div className="heatmap-weekday-labels" aria-hidden="true"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span></div>
+            <div className="heatmap" role="img" aria-label={`Daily positive activity count for ${monthLabel}`}>
+              {days.map((day, index) => day
+                ? <i key={day.dateKey} className={`level-${day.level}${day.isFuture ? ' is-future' : ''}`} title={`${day.dateKey}: ${day.goodCount} good ${day.goodCount === 1 ? 'activity' : 'activities'}, ${day.badCount} bad ${day.badCount === 1 ? 'activity' : 'activities'}${day.isFuture ? ' · upcoming' : ''}`} />
+                : <i key={`empty-${index}`} className="is-empty" aria-hidden="true" />)}
+            </div>
+          </div>
+          <div className="heatmap-summary">
+            <div className="heatmap-active-days"><strong className={`heatmap-stat-number heatmap-gradient-${monthGradient}`}>{activeDays}</strong><span>active {activeDays === 1 ? 'day' : 'days'}</span></div>
+            <p>Most Logged: <b>{topHabit}</b></p>
+          </div>
+        </div>
+        <div className="heatmap-label"><span>{monthLabel}</span><div className="heatmap-legend"><span>Less</span>{[0, 1, 2, 3, 4].map((level) => <i key={level} className={`level-${level}`} />)}<span>More</span></div></div>
       </section>
     </div>
   </div>;
