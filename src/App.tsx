@@ -65,6 +65,7 @@ type Log = {
   reaction?: 'respect' | 'proof' | 'rip';
   note?: string | null;
   proofUrl?: string;
+  proofPath?: string | null;
   loggedAt?: string;
   comments: ActivityComment[];
   reactionCounts: Record<Reaction, number>;
@@ -102,6 +103,10 @@ type ActivityRow = {
 type ScoreEntry = {
   id: string;
   user_id: string;
+  points: number;
+};
+type WeeklyBonus = {
+  winner_id: string;
   points: number;
 };
 type ActionDeletionRequest = {
@@ -295,6 +300,10 @@ function ArenaApp({
 }) {
   const [profileOpen, setProfileOpen] = useState(false);
   const [customActionOpen, setCustomActionOpen] = useState(false);
+  const [consistencyCounts, setConsistencyCounts] = useState<Record<string, number>>({});
+  const [weeklyBonus, setWeeklyBonus] = useState<WeeklyBonus | null>(null);
+  const [editingLog, setEditingLog] = useState<Log | null>(null);
+  const [passwordOpen, setPasswordOpen] = useState(false);
   const [availableActions, setAvailableActions] = useState<Action[]>(actions);
   const [logsLoading, setLogsLoading] = useState(true);
   const [scoreEntries, setScoreEntries] = useState<ScoreEntry[]>([]);
@@ -317,6 +326,24 @@ function ArenaApp({
   const [toastExiting, setToastExiting] = useState(false);
   const weekStart = useMemo(() => getWeekStart(now), [now]);
   const weekStartIso = weekStart.toISOString();
+  const previousWeekStart = useMemo(() => {
+    const previous = new Date(weekStart);
+    previous.setDate(previous.getDate() - 7);
+    return previous;
+  }, [weekStartIso]);
+  const previousWeekStartIso = previousWeekStart.toISOString();
+  const weekStartDate = getLocalDateKey(weekStart);
+  const previousWeekStartDate = getLocalDateKey(previousWeekStart);
+  const weekStartOffsetMinutes = weekStart.getTimezoneOffset();
+  const previousWeekStartOffsetMinutes = previousWeekStart.getTimezoneOffset();
+  const consistencyStart = useMemo(() => {
+    const start = new Date(now);
+    start.setHours(0, 0, 0, 0);
+    start.setDate(start.getDate() - 41);
+    return start;
+  }, [now.toDateString()]);
+  const consistencyStartIso = consistencyStart.toISOString();
+  const todayKey = getLocalDateKey(now);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 60_000);
@@ -520,6 +547,64 @@ function ArenaApp({
 
   useEffect(() => {
     let active = true;
+    setWeeklyBonus(null);
+    const loadWeeklyBonus = async () => {
+      try {
+        const { data, error } = await supabase.rpc('award_weekly_duel_bonus', {
+          p_week_start: weekStartDate,
+          p_week_start_at: weekStartIso,
+          p_previous_week_start: previousWeekStartDate,
+          p_previous_week_start_at: previousWeekStartIso,
+          p_week_start_offset_minutes: weekStartOffsetMinutes,
+          p_previous_week_start_offset_minutes: previousWeekStartOffsetMinutes,
+        });
+        if (!active) return;
+        if (error) {
+          console.error('Weekly winner bonus load failed:', error);
+          setToast(`Could not load weekly winner bonus: ${error.message}`);
+          return;
+        }
+        setWeeklyBonus(Array.isArray(data) ? data[0] ?? null : null);
+      } catch (error: unknown) {
+        if (!active) return;
+        console.error('Weekly winner bonus load failed:', error);
+        setToast(`Could not load weekly winner bonus: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
+    void loadWeeklyBonus();
+    return () => {
+      active = false;
+    };
+  }, [previousWeekStartDate, previousWeekStartIso, previousWeekStartOffsetMinutes, setToast, weekStartDate, weekStartIso, weekStartOffsetMinutes]);
+
+  useEffect(() => {
+    let active = true;
+    supabase.from('activity_logs')
+      .select('logged_at')
+      .eq('user_id', session.user.id)
+      .gt('points', 0)
+      .gte('logged_at', consistencyStartIso)
+      .then(({ data, error }) => {
+        if (!active) return;
+        if (error) {
+          console.error('Consistency map load failed:', error);
+          setToast(`Could not load consistency map: ${error.message}`);
+          return;
+        }
+        const counts: Record<string, number> = {};
+        (data ?? []).forEach((entry) => {
+          const dateKey = getLocalDateKey(new Date(entry.logged_at));
+          counts[dateKey] = (counts[dateKey] ?? 0) + 1;
+        });
+        setConsistencyCounts(counts);
+      });
+    return () => {
+      active = false;
+    };
+  }, [consistencyStartIso, refreshToken, session.user.id, setToast]);
+
+  useEffect(() => {
+    let active = true;
     supabase.from('action_templates').select('id, title, icon, points, category').eq('is_archived', false).order('created_at', { ascending: true })
       .then(({ data, error }) => {
         if (!active) return;
@@ -685,6 +770,7 @@ function ArenaApp({
           icon: iconForActivity(row.icon),
           note: row.note,
           proofUrl,
+          proofPath: row.proof_image_path,
           reaction: reactionByActivity.get(row.id),
           loggedAt: row.logged_at,
           comments: commentsByActivity.get(row.id) ?? [],
@@ -725,6 +811,7 @@ function ArenaApp({
             time: 'Just now',
             icon: iconForActivity(row.icon),
             note: row.note,
+            proofPath: row.proof_image_path,
             reaction: row.opponent_reaction ?? undefined,
             loggedAt: row.logged_at,
             comments: [],
@@ -775,9 +862,9 @@ function ArenaApp({
     }
   };
 
-  const commentOnLog = async (logId: string, body: string) => {
+  const commentOnLog = async (logId: string, body: string): Promise<boolean> => {
     const target = logs.find((log) => log.id === logId);
-    if (!target || target.isOwn || !body.trim()) return;
+    if (!target || !body.trim()) return false;
     const { data, error } = await supabase.from('activity_comments')
       .insert({ activity_id: logId, user_id: session.user.id, body: body.trim() })
       .select('id, activity_id, user_id, body, created_at')
@@ -785,25 +872,33 @@ function ArenaApp({
     if (error) {
       console.error('Activity comment create failed:', error);
       setToast(`Could not add comment: ${error.message}`);
-      return;
+      return false;
     }
     setLogs((current) => current.map((log) => log.id === logId
       ? { ...log, comments: [...log.comments, { id: data.id, userId: data.user_id, author: ownName, body: data.body, createdAt: data.created_at }] }
       : log));
     void sendPushNotification(target.userId, 'comment', `${ownName} commented on your activity`, data.body, logId, profile?.avatarUrl);
+    return true;
   };
 
   const scores = useMemo(() => {
     const you = scoreEntries.filter((entry) => entry.user_id === session.user.id).reduce((total, entry) => total + entry.points, 0);
-    const maya = scoreEntries.filter((entry) => entry.user_id !== session.user.id).reduce((total, entry) => total + entry.points, 0);
-    return { you, maya };
-  }, [scoreEntries, session.user.id]);
-  const lead = scores.you - scores.maya;
-  const scoreTotal = Math.abs(scores.you) + Math.abs(scores.maya);
-  const youWidth = scoreTotal === 0 ? '50%' : `${Math.round(((scores.you - scores.maya + scoreTotal) / (2 * scoreTotal)) * 100)}%`;
+    const opponentScore = scoreEntries.filter((entry) => entry.user_id !== session.user.id).reduce((total, entry) => total + entry.points, 0);
+    const yourBonus = weeklyBonus?.winner_id === session.user.id ? weeklyBonus.points : 0;
+    const opponentBonus = weeklyBonus && weeklyBonus.winner_id !== session.user.id ? weeklyBonus.points : 0;
+    return { you: you + yourBonus, opponent: opponentScore + opponentBonus };
+  }, [scoreEntries, session.user.id, weeklyBonus]);
+  const lead = scores.you - scores.opponent;
+  const scoreTotal = Math.abs(scores.you) + Math.abs(scores.opponent);
+  const youWidth = scoreTotal === 0 ? '50%' : `${Math.round(((scores.you - scores.opponent + scoreTotal) / (2 * scoreTotal)) * 100)}%`;
   const ownName = profile?.username ?? session.user.email ?? 'You';
   const opponent = Object.values(profiles).find((candidate) => candidate.id !== session.user.id);
   const opponentName = opponent?.username ?? 'Opponent';
+  const goHome = () => {
+    setActiveNav('Sparq');
+    setMenuOpen(false);
+    setNotificationsOpen(false);
+  };
   const pendingDeletionIds = useMemo(
     () => new Set(deletionRequests.filter((request) => request.status === 'pending').map((request) => request.action_template_id)),
     [deletionRequests],
@@ -858,12 +953,19 @@ function ArenaApp({
       points: data.points,
       time: 'Just now',
       icon: action.icon,
+      note: null,
+      proofPath: null,
+      loggedAt: data.logged_at,
       comments: [],
       reactionCounts: { respect: 0, proof: 0, rip: 0 },
     }, ...current]);
     setScoreEntries((current) => current.some((entry) => entry.id === data.id)
       ? current
       : [...current, { id: data.id, user_id: data.user_id, points: data.points }]);
+    if (data.points > 0) {
+      const dateKey = getLocalDateKey(new Date(data.logged_at));
+      setConsistencyCounts((current) => ({ ...current, [dateKey]: (current[dateKey] ?? 0) + 1 }));
+    }
     setDrawer({ action, logId: data.id });
     void sendPushNotification(opponent?.id, 'log', `${ownName} logged an activity`, `${action.title} · ${action.points > 0 ? '+' : ''}${action.points} XP`, data.id, profile?.avatarUrl);
   };
@@ -1068,7 +1170,7 @@ function ArenaApp({
 
   const deleteActivityLog = async (logId: string) => {
     const { data: row, error: loadError } = await supabase.from('activity_logs')
-      .select('proof_image_path')
+      .select('proof_image_path, points, logged_at')
       .eq('id', logId)
       .eq('user_id', session.user.id)
       .single();
@@ -1085,6 +1187,18 @@ function ArenaApp({
     }
     setLogs((current) => current.filter((log) => log.id !== logId));
     setScoreEntries((current) => current.filter((entry) => entry.id !== logId));
+    if (row.points > 0) {
+      const dateKey = getLocalDateKey(new Date(row.logged_at));
+      setConsistencyCounts((current) => {
+        const nextCount = Math.max(0, (current[dateKey] ?? 0) - 1);
+        if (nextCount === 0) {
+          const next = { ...current };
+          delete next[dateKey];
+          return next;
+        }
+        return { ...current, [dateKey]: nextCount };
+      });
+    }
     if (row.proof_image_path) {
       const { error: proofError } = await supabase.storage.from('proofs').remove([row.proof_image_path]);
       if (proofError) {
@@ -1156,14 +1270,14 @@ function ArenaApp({
       {(pullDistance > 0 || refreshing) && <div className="pull-refresh-indicator" style={{ transform: `translate(-50%, ${refreshing ? 16 : pullDistance - 28}px)` }}><span className="pull-refresh-spinner" />{refreshing ? 'Refreshing' : 'Pull to refresh'}</div>}
       <header className="mobile-header">
         <button className={`icon-btn menu-toggle ${menuOpen ? 'is-open' : ''}`} onClick={() => setMenuOpen(!menuOpen)} aria-label="Toggle navigation" aria-expanded={menuOpen}>{menuOpen ? <X size={20} /> : <Menu size={20} />}</button>
-        <div className="wordmark"><SparqLogo /><span>SPARQ</span></div>
+        <button type="button" className="wordmark wordmark-home" onClick={goHome} aria-label="Go to Sparq home"><SparqLogo /><span>SPARQ</span></button>
         <div className="notification-anchor">
           <button className="icon-btn notification-trigger" onClick={() => { setNotificationsOpen((open) => !open); setMenuOpen(false); }} aria-label="Open notifications" aria-expanded={notificationsOpen}><Bell size={18} />{notifications.some((notification) => !notification.readAt) && <span className="notification-dot" />}</button>
           {notificationsOpen && <NotificationMenu notifications={notifications} profiles={profiles} pushEnabled={pushEnabled} pushBusy={pushBusy} onEnablePush={enablePush} onDisablePush={disablePush} onMarkRead={markNotificationRead} onMarkAllRead={markAllNotificationsRead} onClose={() => setNotificationsOpen(false)} />}
         </div>
       </header>
       <aside className={`sidebar ${menuOpen ? 'is-open' : ''}`}>
-        <div className="brand-lockup"><div className="wordmark"><SparqLogo /><span>SPARQ</span></div><span className="brand-kicker">SPARQ SYSTEM</span></div>
+        <div className="brand-lockup"><button type="button" className="wordmark wordmark-home" onClick={goHome} aria-label="Go to Sparq home"><SparqLogo /><span>SPARQ</span></button><span className="brand-kicker">SPARQ SYSTEM</span></div>
         <div className="player-card"><div>{profile ? <strong>{profile.username}</strong> : <span className="skeleton skeleton-line profile-skeleton" />}<span>Active player</span></div><span className="online-dot" /></div>
         <nav className="nav">
           {navItems.map(({ label, icon: NavIcon }) => <button key={label} className={activeNav === label ? 'active' : ''} onClick={() => { setActiveNav(label); setMenuOpen(false); }}><NavIcon size={17} />{label}</button>)}
@@ -1174,12 +1288,14 @@ function ArenaApp({
       <main className="main">
         <div className="topline"><div><span className="section-tag">{now.toLocaleDateString(undefined, { weekday: 'long' })} / Week {getIsoWeekNumber(now)}</span><h1>{activeNav === 'Sparq' ? 'Stay awake.' : activeNav === 'Shared feed' ? 'Shared log.' : 'Know your patterns.'}</h1></div><div className="topline-actions"><span className={`live-badge ${connection}`}><span />{connection === 'connected' ? 'LIVE SYNC' : connection === 'offline' ? 'OFFLINE' : 'CONNECTING'}</span><button className="icon-btn" onClick={() => setGuideOpen(true)} aria-label="Open Sparq guide"><CircleHelp size={18} /></button><div className="avatar you">{profile?.avatarUrl ? <img src={profile.avatarUrl} alt="" /> : initials(profile?.username ?? session.user.email ?? 'P')}</div></div></div>
 
-        {activeNav === 'Sparq' && <ArenaView actions={availableActions} logs={logs} logsLoading={logsLoading} scores={scores} lead={lead} youWidth={youWidth} stake={stake} now={now} ownName={ownName} opponentName={opponentName} ownAvatarUrl={profile?.avatarUrl} opponentAvatarUrl={opponent?.avatarUrl} pendingDeletionIds={pendingDeletionIds} onLog={logAction} onOpenCustom={() => setCustomActionOpen(true)} onRequestCustomActionDeletion={requestCustomActionDeletion} onEditStake={() => setStakeOpen(true)} onViewFeed={() => setActiveNav('Shared feed')} />}
-        {activeNav === 'Shared feed' && <FeedView logs={logs} logsLoading={logsLoading} onReaction={reactToLog} onComment={commentOnLog} />}
-        {activeNav === 'Zombie autopsy' && <StatsView logs={logs} scores={scores} />}
+        {activeNav === 'Sparq' && <ArenaView actions={availableActions} logs={logs} logsLoading={logsLoading} scores={scores} lead={lead} youWidth={youWidth} stake={stake} now={now} ownName={ownName} opponentName={opponentName} ownAvatarUrl={profile?.avatarUrl} opponentAvatarUrl={opponent?.avatarUrl} ownHasBonus={weeklyBonus?.winner_id === session.user.id} opponentHasBonus={Boolean(weeklyBonus && weeklyBonus.winner_id !== session.user.id)} pendingDeletionIds={pendingDeletionIds} onLog={logAction} onOpenCustom={() => setCustomActionOpen(true)} onRequestCustomActionDeletion={requestCustomActionDeletion} onEditStake={() => setStakeOpen(true)} onViewFeed={() => setActiveNav('Shared feed')} />}
+        {activeNav === 'Shared feed' && <FeedView logs={logs} logsLoading={logsLoading} onReaction={reactToLog} onComment={commentOnLog} onEdit={(log) => setEditingLog(log)} />}
+        {activeNav === 'Zombie autopsy' && <StatsView logs={logs} scores={scores} ownName={ownName} opponentName={opponentName} ownAvatarUrl={profile?.avatarUrl} opponentAvatarUrl={opponent?.avatarUrl} consistencyCounts={consistencyCounts} todayKey={todayKey} ownHasBonus={weeklyBonus?.winner_id === session.user.id} opponentHasBonus={Boolean(weeklyBonus && weeklyBonus.winner_id !== session.user.id)} />}
       </main>
       {drawer && <BottomDrawer key={drawer.logId} action={drawer.action} logId={drawer.logId} session={session} onUpdated={(patch) => setLogs((current) => current.map((log) => log.id === drawer.logId ? { ...log, ...patch } : log))} onDelete={deleteActivityLog} onClose={() => setDrawer(null)} />}
-      {profileOpen && profile && <ProfileModal profile={profile} session={session} onSaved={(nextProfile) => { setProfile(nextProfile); setProfiles((current) => ({ ...current, [nextProfile.id]: nextProfile })); setProfileOpen(false); }} onClose={() => setProfileOpen(false)} />}
+      {profileOpen && profile && <ProfileModal profile={profile} session={session} onSaved={(nextProfile) => { setProfile(nextProfile); setProfiles((current) => ({ ...current, [nextProfile.id]: nextProfile })); setProfileOpen(false); }} onChangePassword={() => setPasswordOpen(true)} onClose={() => setProfileOpen(false)} />}
+      {passwordOpen && <ChangePasswordModal onClose={() => setPasswordOpen(false)} setToast={setToast} />}
+      {editingLog && <ActivityEditModal log={editingLog} session={session} onUpdated={(patch) => setLogs((current) => current.map((log) => log.id === editingLog.id ? { ...log, ...patch } : log))} setToast={setToast} onClose={() => setEditingLog(null)} />}
       {customActionOpen && <CreateActionModal onCreate={createCustomAction} onClose={() => setCustomActionOpen(false)} />}
       {incomingDeletionRequest && <ActionDeletionApprovalModal actionTitle={incomingDeletionAction?.title ?? 'Custom action'} requesterName={profiles[incomingDeletionRequest.requested_by]?.username ?? 'Your partner'} busy={deletionResponseBusyId === incomingDeletionRequest.id} onRespond={(approve) => respondToCustomActionDeletion(incomingDeletionRequest, approve)} />}
       {stakeOpen && <StakeModal initialValue={stake} onSave={saveStake} onClose={() => setStakeOpen(false)} />}
@@ -1313,7 +1429,7 @@ function initials(value: string): string {
   return value.trim().slice(0, 2).toUpperCase() || 'P';
 }
 
-function ProfileModal({ profile, session, onSaved, onClose }: { profile: Profile; session: Session; onSaved: (profile: Profile) => void; onClose: () => void }) {
+function ProfileModal({ profile, session, onSaved, onChangePassword, onClose }: { profile: Profile; session: Session; onSaved: (profile: Profile) => void; onChangePassword: () => void; onClose: () => void }) {
   const [username, setUsername] = useState(profile.username);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
@@ -1380,7 +1496,57 @@ function ProfileModal({ profile, session, onSaved, onClose }: { profile: Profile
     setStatus('Profile image updated');
   };
 
-  return <div className="profile-modal-backdrop" role="dialog" aria-modal="true" aria-label="Edit profile" onClick={onClose}><form className="profile-modal" onSubmit={save} onClick={(event) => event.stopPropagation()}><div className="profile-modal-header"><div><span className="eyebrow">YOUR PROFILE</span><h2>Edit identity</h2></div><button type="button" className="icon-btn" onClick={onClose} aria-label="Close profile editor"><X size={18} /></button></div><div className="profile-preview"><div className="avatar you">{profile.avatarUrl ? <img src={profile.avatarUrl} alt="" /> : initials(username || 'P')}</div><div><strong>{username || 'Your username'}</strong><span>Visible to your Sparq partner</span><button type="button" className="avatar-change" onClick={() => avatarInput.current?.click()} disabled={avatarBusy}>{avatarBusy ? 'Uploading…' : 'Edit profile picture'}</button><input ref={avatarInput} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" onChange={uploadAvatar} /></div></div><label>Username<input value={username} onChange={(event) => setUsername(event.target.value)} minLength={2} maxLength={24} required /></label>{status && <p className="profile-status">{status}</p>}{error && <p className="auth-error">{error}</p>}<button className="auth-submit" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save profile'}</button></form></div>;
+  return <div className="profile-modal-backdrop" role="dialog" aria-modal="true" aria-label="Edit profile" onClick={onClose}><form className="profile-modal" onSubmit={save} onClick={(event) => event.stopPropagation()}><div className="profile-modal-header"><div><span className="eyebrow">YOUR PROFILE</span><h2>Edit identity</h2></div><button type="button" className="icon-btn" onClick={onClose} aria-label="Close profile editor"><X size={18} /></button></div><div className="profile-preview"><div className="avatar you">{profile.avatarUrl ? <img src={profile.avatarUrl} alt="" /> : initials(username || 'P')}</div><div><strong>{username || 'Your username'}</strong><span>Visible to your Sparq partner</span><button type="button" className="avatar-change" onClick={() => avatarInput.current?.click()} disabled={avatarBusy}>{avatarBusy ? 'Uploading…' : 'Edit profile picture'}</button><input ref={avatarInput} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" onChange={uploadAvatar} /></div></div><label>Username<input value={username} onChange={(event) => setUsername(event.target.value)} minLength={2} maxLength={24} required /></label>{status && <p className="profile-status">{status}</p>}{error && <p className="auth-error">{error}</p>}<button className="auth-submit" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save profile'}</button><div className="profile-security"><span><strong>Password</strong><small>Update your account sign-in password.</small></span><button type="button" className="outline-btn" onClick={onChangePassword}><LockKeyhole size={14} />Change password</button></div></form></div>;
+}
+
+function ChangePasswordModal({ setToast, onClose }: { setToast: (message: string) => void; onClose: () => void }) {
+  const [password, setPassword] = useState('');
+  const [confirmation, setConfirmation] = useState('');
+  const [error, setError] = useState('');
+  const [status, setStatus] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (password.length < 8) {
+      setError('Use at least 8 characters for your new password.');
+      return;
+    }
+    if (password !== confirmation) {
+      setError('The passwords do not match.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      const { error: updateError } = await supabase.auth.updateUser({ password });
+      if (updateError) {
+        setError(updateError.message);
+        setSaving(false);
+        return;
+      }
+      setToast('Password updated');
+      setPassword('');
+      setConfirmation('');
+      setStatus('Password updated successfully.');
+      setSaving(false);
+    } catch (updateError: unknown) {
+      console.error('Password update failed:', updateError);
+      setError(updateError instanceof Error ? updateError.message : String(updateError));
+      setSaving(false);
+    }
+  };
+
+  return <div className="profile-modal-backdrop password-modal-backdrop" role="dialog" aria-modal="true" aria-label="Change password" onClick={() => !saving && onClose()}>
+    <form className="profile-modal password-modal" onSubmit={submit} onClick={(event) => event.stopPropagation()}>
+      <div className="profile-modal-header"><div><span className="eyebrow">ACCOUNT SECURITY</span><h2>Change password</h2></div><button type="button" className="icon-btn" onClick={onClose} disabled={saving} aria-label="Close password form"><X size={18} /></button></div>
+      <label>New password<input type="password" autoComplete="new-password" minLength={8} value={password} onChange={(event) => setPassword(event.target.value)} required /></label>
+      <label>Confirm new password<input type="password" autoComplete="new-password" value={confirmation} onChange={(event) => setConfirmation(event.target.value)} required /></label>
+      {error && <p className="auth-error" role="alert">{error}</p>}
+      {status && <p className="profile-status" role="status">{status}</p>}
+      <button className="auth-submit" type="submit" disabled={saving}>{saving ? 'Updating…' : 'Update password'}</button>
+    </form>
+  </div>;
 }
 
 function iconForActivity(name: string): Icon {
@@ -1394,6 +1560,16 @@ function formatRelativeTime(timestamp: string): string {
   const elapsedHours = Math.floor(elapsedMinutes / 60);
   if (elapsedHours < 24) return `${elapsedHours} hr ago`;
   return `${Math.floor(elapsedHours / 24)} day ago`;
+}
+
+function getLocalDateKey(date: Date): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function canEditActivity(log: Pick<Log, 'isOwn' | 'loggedAt'>): boolean {
+  if (!log.isOwn || !log.loggedAt) return false;
+  const age = Date.now() - new Date(log.loggedAt).getTime();
+  return Number.isFinite(age) && age >= 0 && age <= 15 * 60 * 1000;
 }
 
 function getWeekStart(date: Date): Date {
@@ -1462,15 +1638,15 @@ function AuthScreen({ error, onError }: { error: string; onError: (message: stri
     setSubmitting(false);
   };
 
-  return <div className="auth-shell"><div className="auth-card"><div className="auth-brand"><div className="wordmark">  <SparqLogo /><span>SPARQ</span></div><span className="brand-kicker">SPARQ SYSTEM</span></div><span className="eyebrow">PRIVATE TWO-PLAYER SPARQ</span><h1>Stay awake.</h1><p className="auth-intro">Sign in to enter your shared accountability space.</p><form onSubmit={submit}><label>Email<><span className="auth-input"><Mail size={16} /><input type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@example.com" required /></span></></label><label>Password<><span className="auth-input"><LockKeyhole size={16} /><input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Your password" required /></span></></label>{error && <p className="auth-error" role="alert">{error}</p>}<button className="auth-submit" type="submit" disabled={submitting}><LogIn size={16} />{submitting ? 'Entering…' : 'Enter Sparq'}</button></form><p className="auth-footnote">Access is limited to the two invited players.</p></div></div>;
+  return <div className="auth-shell"><div className="auth-card"><div className="auth-brand"><a className="wordmark wordmark-home" href="/" aria-label="Go to Sparq home"><SparqLogo /><span>SPARQ</span></a><span className="brand-kicker">SPARQ SYSTEM</span></div><span className="eyebrow">PRIVATE TWO-PLAYER SPARQ</span><h1>Stay awake.</h1><p className="auth-intro">Sign in to enter your shared accountability space.</p><form onSubmit={submit}><label>Email<><span className="auth-input"><Mail size={16} /><input type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@example.com" required /></span></></label><label>Password<><span className="auth-input"><LockKeyhole size={16} /><input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Your password" required /></span></></label>{error && <p className="auth-error" role="alert">{error}</p>}<button className="auth-submit" type="submit" disabled={submitting}><LogIn size={16} />{submitting ? 'Entering…' : 'Enter Sparq'}</button></form><p className="auth-footnote">Access is limited to the two invited players.</p></div></div>;
 }
 
-function ArenaView({ actions, logs, logsLoading, scores, lead, youWidth, stake, now, ownName, opponentName, ownAvatarUrl, opponentAvatarUrl, pendingDeletionIds, onLog, onOpenCustom, onRequestCustomActionDeletion, onEditStake, onViewFeed }: { actions: Action[]; logs: Log[]; logsLoading: boolean; scores: { you: number; maya: number }; lead: number; youWidth: string; stake: string; now: Date; ownName: string; opponentName: string; ownAvatarUrl?: string; opponentAvatarUrl?: string; pendingDeletionIds: Set<string>; onLog: (action: Action) => void; onOpenCustom: () => void; onRequestCustomActionDeletion: (action: Action) => void; onEditStake: () => void; onViewFeed: () => void }) {
+function ArenaView({ actions, logs, logsLoading, scores, lead, youWidth, stake, now, ownName, opponentName, ownAvatarUrl, opponentAvatarUrl, ownHasBonus, opponentHasBonus, pendingDeletionIds, onLog, onOpenCustom, onRequestCustomActionDeletion, onEditStake, onViewFeed }: { actions: Action[]; logs: Log[]; logsLoading: boolean; scores: { you: number; opponent: number }; lead: number; youWidth: string; stake: string; now: Date; ownName: string; opponentName: string; ownAvatarUrl?: string; opponentAvatarUrl?: string; ownHasBonus: boolean; opponentHasBonus: boolean; pendingDeletionIds: Set<string>; onLog: (action: Action) => void; onOpenCustom: () => void; onRequestCustomActionDeletion: (action: Action) => void; onEditStake: () => void; onViewFeed: () => void }) {
   const positives = actions.filter((action) => action.kind === 'positive');
   const negatives = actions.filter((action) => action.kind === 'negative');
   return <div className="arena-view">
     <section className="stake-banner"><div className="stake-copy"><span className="eyebrow">WEEKLY STAKE / ACTIVE</span><h2>{stake}</h2><p>Resets in <strong>{formatResetCountdown(now)}</strong> · Keep it clean.</p></div><div className="stake-actions"><button className="stake-edit" onClick={onEditStake}>Edit</button><div className="stake-badge"><Trophy size={18} /><span>WEEK {getIsoWeekNumber(now)}</span></div></div></section>
-    <section className="duel-card"><div className="duel-heading"><div><span className="eyebrow">THE WEEKLY DUEL</span><h2>Who is more awake?</h2></div><span className="duel-status"><span />{opponentName} IS ONLINE</span></div><div className="score-row"><div className="score-block"><span className="avatar you">{ownAvatarUrl ? <img src={ownAvatarUrl} alt="" /> : initials(ownName)}</span><div><span className="score-name">{ownName}</span><strong>{scores.you}<small> XP</small></strong></div></div><div className="score-center"><span>NET XP</span><strong>{lead >= 0 ? '+' : ''}{lead}</strong></div><div className="score-block right"><div><span className="score-name">{opponentName}</span><strong>{scores.maya}<small> XP</small></strong></div><span className="avatar maya">{opponentAvatarUrl ? <img src={opponentAvatarUrl} alt="" /> : initials(opponentName)}</span></div></div><div className="tug-track"><div className="tug-you" style={{ width: youWidth }} /></div><div className="tug-labels"><span>{ownName} <b>{scores.you}</b></span><span>{opponentName} <b>{scores.maya}</b></span></div></section>
+    <section className="duel-card"><div className="duel-heading"><div><span className="eyebrow">THE WEEKLY DUEL</span><h2>Who is more awake?</h2></div><span className="duel-status"><span />{opponentName} IS ONLINE</span></div><div className="score-row"><div className="score-block"><span className="avatar you">{ownAvatarUrl ? <img src={ownAvatarUrl} alt="" /> : initials(ownName)}</span><div><span className="score-name">{ownName}</span><strong>{scores.you}<small> XP</small></strong>{ownHasBonus && <small className="weekly-bonus-label">+50 headstart</small>}</div></div><div className="score-center"><span>NET XP</span><strong>{lead >= 0 ? '+' : ''}{lead}</strong></div><div className="score-block right"><div><span className="score-name">{opponentName}</span><strong>{scores.opponent}<small> XP</small></strong>{opponentHasBonus && <small className="weekly-bonus-label">+50 headstart</small>}</div><span className="avatar opponent">{opponentAvatarUrl ? <img src={opponentAvatarUrl} alt="" /> : initials(opponentName)}</span></div></div><div className="tug-track"><div className="tug-you" style={{ width: youWidth }} /></div><div className="tug-labels"><span>{ownName} <b>{scores.you}</b></span><span>{opponentName} <b>{scores.opponent}</b></span></div></section>
     <div className="action-heading"><div><span className="eyebrow">TAP TO LOG</span><h2>Make a move</h2></div><span className="action-hint"><Sparkles size={14} /> Review and confirm each log</span></div>
     <section className="action-section"><div className="action-label positive-label"><span className="label-line" />DELIBERATE ACTS <span className="xp-key">+ XP</span></div><div className="action-grid">{positives.map((action) => <ActionTile key={action.id ?? action.title} action={action} onClick={onLog} onRequestDelete={action.id ? onRequestCustomActionDeletion : undefined} deletionPending={action.id ? pendingDeletionIds.has(action.id) : false} />)}<button className="action-tile custom-tile" onClick={onOpenCustom}><span className="custom-icon"><Plus size={22} /></span><strong>Custom log</strong><small>Make your own tile</small></button></div></section>
     <section className="action-section"><div className="action-label negative-label"><span className="label-line" />ZOMBIE SLIP-UPS <span className="xp-key">- XP</span></div><div className="action-grid negative-grid">{negatives.map((action) => <ActionTile key={action.id ?? action.title} action={action} onClick={onLog} onRequestDelete={action.id ? onRequestCustomActionDeletion : undefined} deletionPending={action.id ? pendingDeletionIds.has(action.id) : false} />)}</div></section>
@@ -1494,7 +1670,7 @@ function MiniLog({ log }: { log: Log }) {
   return <div className="mini-log"><span className={`mini-icon ${log.points > 0 ? 'positive' : 'negative'}`}><LogIcon size={14} /></span><div><strong>{log.player} · {log.action}</strong><small>{log.time}</small></div><b className={log.points > 0 ? 'gain' : 'loss'}>{log.points > 0 ? '+' : ''}{log.points}</b></div>;
 }
 
-function FeedView({ logs, logsLoading, onReaction, onComment }: { logs: Log[]; logsLoading: boolean; onReaction: (logId: string, reaction: Reaction) => void; onComment: (logId: string, body: string) => Promise<void> }) {
+function FeedView({ logs, logsLoading, onReaction, onComment, onEdit }: { logs: Log[]; logsLoading: boolean; onReaction: (logId: string, reaction: Reaction) => void; onComment: (logId: string, body: string) => Promise<boolean>; onEdit: (log: Log) => void }) {
   return (
     <div className="subview">
       <section className="panel feed-panel">
@@ -1502,7 +1678,7 @@ function FeedView({ logs, logsLoading, onReaction, onComment }: { logs: Log[]; l
           const LogIcon = log.icon;
           return <div className={`feed-row ${log.isOwn ? 'is-own' : 'is-opponent'}`} key={log.id}>
             <div className="feed-content">
-              <div className="feed-card-header"><div className="feed-identity"><div className={`avatar ${log.isOwn ? 'you' : 'maya'}`}>{log.avatarUrl ? <img src={log.avatarUrl} alt="" /> : initials(log.player)}</div><span><strong>{log.player}</strong><small>{log.isOwn ? 'YOU' : 'PARTNER'} · {log.time}</small></span></div><b className="feed-xp-badge">{log.points > 0 ? '+' : ''}{log.points} XP</b></div>
+              <div className="feed-card-header"><div className="feed-identity"><div className={`avatar ${log.isOwn ? 'you' : 'opponent'}`}>{log.avatarUrl ? <img src={log.avatarUrl} alt="" /> : initials(log.player)}</div><span><strong>{log.player}</strong><small>{log.isOwn ? 'YOU' : 'PARTNER'} · {log.time}</small></span></div><div className="feed-card-tools">{log.isOwn && canEditActivity(log) && <button type="button" className="feed-edit-button" onClick={() => onEdit(log)}><Pencil size={13} />Edit</button>}<b className="feed-xp-badge">{log.points > 0 ? '+' : ''}{log.points} XP</b></div></div>
               <div className="feed-card-copy"><h3 className={`feed-activity-title ${log.points > 0 ? 'gain' : 'loss'}`}><LogIcon size={16} />{log.action}</h3>{log.note && <p className="feed-note">{log.note}</p>}</div>
               {log.proofUrl && <img className="feed-proof" src={log.proofUrl} alt={`${log.action} proof`} />}
               <div className="feed-actions"><div className="reaction-row"><button disabled={log.isOwn} onClick={() => onReaction(log.id, 'respect')} className={`reaction-respect ${log.reaction === 'respect' ? 'selected' : ''}`} aria-label="Respect"><PixelReactionIcon reaction="respect" /><span>{log.reactionCounts.respect}</span></button><button disabled={log.isOwn} onClick={() => onReaction(log.id, 'proof')} className={`reaction-proof ${log.reaction === 'proof' ? 'selected' : ''}`} aria-label="Request proof"><PixelReactionIcon reaction="proof" /><span>{log.reactionCounts.proof}</span></button><button disabled={log.isOwn} onClick={() => onReaction(log.id, 'rip')} className={`reaction-rip ${log.reaction === 'rip' ? 'selected' : ''}`} aria-label="RIP"><PixelReactionIcon reaction="rip" /><span>{log.reactionCounts.rip}</span></button></div><span className="feed-comment-count">{log.comments.length} {log.comments.length === 1 ? 'comment' : 'comments'}</span></div>
@@ -1516,7 +1692,7 @@ function FeedView({ logs, logsLoading, onReaction, onComment }: { logs: Log[]; l
   );
 }
 
-function CommentComposer({ onSubmit }: { onSubmit: (body: string) => Promise<void> }) {
+function CommentComposer({ onSubmit }: { onSubmit: (body: string) => Promise<boolean> }) {
   const [value, setValue] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -1524,8 +1700,8 @@ function CommentComposer({ onSubmit }: { onSubmit: (body: string) => Promise<voi
     event.preventDefault();
     if (!value.trim() || busy) return;
     setBusy(true);
-    await onSubmit(value);
-    setValue('');
+    const saved = await onSubmit(value);
+    if (saved) setValue('');
     setBusy(false);
   };
 
@@ -1536,7 +1712,18 @@ function FeedSkeleton() {
   return <>{[1, 2, 3].map((item) => <div className="feed-skeleton" key={item}><span className="skeleton skeleton-avatar" /><div className="skeleton skeleton-bubble" /></div>)}</>;
 }
 
-function StatsView({ logs, scores }: { logs: Log[]; scores: { you: number; maya: number } }) {
+function StatsView({ logs, scores, ownName, opponentName, ownAvatarUrl, opponentAvatarUrl, consistencyCounts, todayKey, ownHasBonus, opponentHasBonus }: {
+  logs: Log[];
+  scores: { you: number; opponent: number };
+  ownName: string;
+  opponentName: string;
+  ownAvatarUrl?: string;
+  opponentAvatarUrl?: string;
+  consistencyCounts: Record<string, number>;
+  todayKey: string;
+  ownHasBonus: boolean;
+  opponentHasBonus: boolean;
+}) {
   const positiveCounts = new Map<string, number>();
   const negativeCounts = new Map<string, number>();
   logs.forEach((log) => {
@@ -1546,12 +1733,178 @@ function StatsView({ logs, scores }: { logs: Log[]; scores: { you: number; maya:
   const topHabit = [...positiveCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'No data yet';
   const weakSpot = [...negativeCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'No slip-ups yet';
   const cleanDays = new Set(logs.filter((log) => log.points > 0 && log.loggedAt).map((log) => log.loggedAt?.slice(0, 10))).size;
-  const compareTotal = Math.abs(scores.you) + Math.abs(scores.maya);
-  const compareWidth = compareTotal === 0 ? 50 : ((scores.you - scores.maya + compareTotal) / (2 * compareTotal)) * 100;
-  return <div className="subview"><div className="subview-heading"><div><span className="eyebrow">WEEKLY REPORT</span><h2>Know your patterns.</h2><p>No shame. Just useful evidence.</p></div><button className="outline-btn"><RotateCcw size={15} />This week</button></div><div className="stats-grid"><section className="panel stat-feature"><span className="eyebrow">NET XP COMPARISON</span><div className="big-compare"><div><strong>{scores.you}</strong><span>You</span></div><span>vs</span><div><strong>{scores.maya}</strong><span>Maya</span></div></div><div className="compare-bar"><span style={{ width: `${compareWidth}%` }} /></div></section><section className="panel metric-card"><span className="metric-icon green"><Shield size={18} /></span><span className="eyebrow">CLEAN DAYS</span><strong>{cleanDays}</strong><p>Based on your logged activity</p></section><section className="panel metric-card"><span className="metric-icon amber"><Skull size={18} /></span><span className="eyebrow">ZOMBIE WEAKNESS</span><strong>{weakSpot}</strong><p>Most frequent slip-up</p></section><section className="panel heatmap-card"><span className="eyebrow">CONSISTENCY MAP</span><div className="heatmap">{Array.from({ length: 42 }, (_, index) => <i key={index} className={logs[index % Math.max(logs.length, 1)]?.points > 0 ? 'high' : index % 4 === 0 ? 'mid' : ''} />)}</div><div className="heatmap-label"><span>Less</span><span>More deliberate</span><strong>{topHabit}</strong></div></section></div></div>;
+  const compareTotal = Math.abs(scores.you) + Math.abs(scores.opponent);
+  const compareWidth = compareTotal === 0 ? 50 : ((scores.you - scores.opponent + compareTotal) / (2 * compareTotal)) * 100;
+  const today = new Date(`${todayKey}T00:00:00`);
+  const days = Array.from({ length: 42 }, (_, index) => {
+    const date = new Date(today);
+    date.setDate(date.getDate() - (41 - index));
+    const dateKey = getLocalDateKey(date);
+    const count = consistencyCounts[dateKey] ?? 0;
+    return { dateKey, count, level: count >= 3 ? 'high' : count === 2 ? 'mid' : count === 1 ? 'low' : '' };
+  });
+  return <div className="subview">
+    <div className="subview-heading"><div><span className="eyebrow">WEEKLY REPORT</span><p>No shame. Just useful evidence.</p></div><button className="outline-btn"><RotateCcw size={15} />This week</button></div>
+    <div className="stats-grid">
+      <section className="panel stat-feature">
+        <span className="eyebrow">NET XP COMPARISON</span>
+        <div className="big-compare">
+          <div className="stats-compare-player"><span className="avatar you">{ownAvatarUrl ? <img src={ownAvatarUrl} alt="" /> : initials(ownName)}</span><strong>{scores.you}</strong><span>{ownName}</span>{ownHasBonus && <small className="weekly-bonus-label">+50 weekly headstart</small>}</div>
+          <span>vs</span>
+          <div className="stats-compare-player"><span className="avatar opponent">{opponentAvatarUrl ? <img src={opponentAvatarUrl} alt="" /> : initials(opponentName)}</span><strong>{scores.opponent}</strong><span>{opponentName}</span>{opponentHasBonus && <small className="weekly-bonus-label">+50 weekly headstart</small>}</div>
+        </div>
+        <div className="compare-bar"><span style={{ width: `${compareWidth}%` }} /></div>
+      </section>
+      <section className="panel metric-card"><span className="metric-icon green"><Shield size={18} /></span><span className="eyebrow">CLEAN DAYS</span><strong>{cleanDays}</strong><p>Based on your logged activity</p></section>
+      <section className="panel metric-card"><span className="metric-icon amber"><Skull size={18} /></span><span className="eyebrow">ZOMBIE WEAKNESS</span><strong>{weakSpot}</strong><p>Most frequent slip-up</p></section>
+      <section className="panel heatmap-card">
+        <span className="eyebrow">CONSISTENCY MAP</span>
+        <p className="consistency-explainer">Each square is a day from the past six weeks. More color means more deliberate actions logged.</p>
+        <div className="heatmap" role="img" aria-label="Daily positive activity count over the last six weeks">
+          {days.map(({ dateKey, count, level }) => <i key={dateKey} className={level} title={`${dateKey}: ${count} deliberate ${count === 1 ? 'action' : 'actions'}`} />)}
+        </div>
+        <div className="heatmap-label"><span>Less</span><span>More deliberate</span></div>
+        <div className="heatmap-top-habit">Most logged positive action: <strong>{topHabit}</strong></div>
+      </section>
+    </div>
+  </div>;
 }
 
-function BottomDrawer({ action, logId, session, onUpdated, onDelete, onClose }: { action: Action; logId: string; session: Session; onUpdated: (patch: Pick<Log, 'note' | 'proofUrl'>) => void; onDelete: (logId: string) => Promise<boolean>; onClose: () => void }) {
+function ActivityEditModal({ log, session, onUpdated, setToast, onClose }: {
+  log: Log;
+  session: Session;
+  onUpdated: (patch: Partial<Pick<Log, 'note' | 'proofPath' | 'proofUrl'>>) => void;
+  setToast: (message: string) => void;
+  onClose: () => void;
+}) {
+  const [note, setNote] = useState(log.note ?? '');
+  const [proofFile, setProofFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  const chooseProof = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0] ?? null;
+    event.target.value = '';
+    if (!file) return;
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setProofFile(null);
+      setError('Use a JPG, PNG, or WebP image.');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setProofFile(null);
+      setError('Proof images must be under 10 MB.');
+      return;
+    }
+    setError('');
+    setProofFile(file);
+  };
+
+  const save = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (busy) return;
+    if (!canEditActivity(log)) {
+      setError('The 15-minute edit window has expired.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    let newProofPath: string | null = null;
+    let databaseUpdated = false;
+    try {
+      if (proofFile) {
+        const extension = proofFile.type.split('/')[1] === 'jpeg' ? 'jpg' : proofFile.type.split('/')[1];
+        newProofPath = `${session.user.id}/${log.id}-${crypto.randomUUID()}.${extension}`;
+        const { error: uploadError } = await supabase.storage.from('proofs').upload(newProofPath, proofFile, {
+          contentType: proofFile.type,
+          upsert: false,
+        });
+        if (uploadError) {
+          console.error('Activity proof replacement upload failed:', uploadError);
+          setError(`Could not upload proof: ${uploadError.message}`);
+          setBusy(false);
+          return;
+        }
+      }
+
+      const updates: { note: string | null; proof_image_path?: string } = { note: note.trim() || null };
+      if (newProofPath) updates.proof_image_path = newProofPath;
+      const { data, error: updateError } = await supabase.from('activity_logs')
+        .update(updates)
+        .eq('id', log.id)
+        .eq('user_id', session.user.id)
+        .select('id')
+        .maybeSingle();
+      if (updateError || !data) {
+        if (newProofPath) {
+          const { error: cleanupError } = await supabase.storage.from('proofs').remove([newProofPath]);
+          if (cleanupError) console.error('Unattached replacement proof cleanup failed:', cleanupError);
+        }
+        if (updateError) {
+          console.error('Activity edit failed:', updateError);
+          setError(`Could not save changes: ${updateError.message}`);
+        } else {
+          setError('The 15-minute edit window has expired.');
+        }
+        setBusy(false);
+        return;
+      }
+
+      databaseUpdated = true;
+      let proofUrl = log.proofUrl;
+      let cleanupWarning = '';
+      if (newProofPath) {
+        const { data: signedProof, error: signedProofError } = await supabase.storage.from('proofs').createSignedUrl(newProofPath, 3600);
+        if (signedProofError) {
+          console.error('Updated proof preview link failed:', signedProofError);
+          proofUrl = undefined;
+          cleanupWarning = 'Changes saved, but the new proof preview could not be loaded.';
+        } else {
+          proofUrl = signedProof.signedUrl;
+        }
+        if (log.proofPath) {
+          const { error: oldProofError } = await supabase.storage.from('proofs').remove([log.proofPath]);
+          if (oldProofError) {
+            console.error('Replaced proof cleanup failed:', oldProofError);
+            cleanupWarning = 'Changes saved, but the previous proof could not be removed.';
+          }
+        }
+      }
+
+      onUpdated({
+        note: note.trim() || null,
+        proofPath: newProofPath ?? log.proofPath,
+        ...(newProofPath ? { proofUrl } : {}),
+      });
+      setToast(cleanupWarning || 'Activity updated');
+      onClose();
+    } catch (saveError: unknown) {
+      console.error('Activity edit failed:', saveError);
+      if (newProofPath && !databaseUpdated) {
+        const { error: cleanupError } = await supabase.storage.from('proofs').remove([newProofPath]);
+        if (cleanupError) console.error('Unattached replacement proof cleanup failed:', cleanupError);
+      }
+      const message = saveError instanceof Error ? saveError.message : String(saveError);
+      setError(databaseUpdated ? `Activity saved, but follow-up cleanup failed: ${message}` : `Could not save changes: ${message}`);
+      setBusy(false);
+    }
+  };
+
+  return <div className="profile-modal-backdrop" role="dialog" aria-modal="true" aria-label="Edit activity" onClick={() => !busy && onClose()}>
+    <form className="profile-modal activity-edit-modal" onSubmit={save} onClick={(event) => event.stopPropagation()}>
+      <div className="profile-modal-header"><div><span className="eyebrow">EDIT ACTIVITY · 15 MINUTES</span><h2>{log.action}</h2></div><button type="button" className="icon-btn" onClick={onClose} disabled={busy} aria-label="Close activity editor"><X size={18} /></button></div>
+      <label>Note<textarea value={note} onChange={(event) => setNote(event.target.value)} maxLength={500} placeholder="Add context…" disabled={busy} /></label>
+      {log.proofUrl && <img className="activity-edit-proof" src={log.proofUrl} alt={`Current proof for ${log.action}`} />}
+      <div className="activity-edit-proof-row"><button type="button" className="outline-btn" onClick={() => fileInput.current?.click()} disabled={busy}><Pencil size={14} />{proofFile ? 'Choose a different image' : log.proofUrl ? 'Replace proof' : 'Add proof'}</button><span>{proofFile?.name ?? ''}</span></div>
+      <input ref={fileInput} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" onChange={chooseProof} />
+      {error && <p className="auth-error" role="alert">{error}</p>}
+      <button className="auth-submit" type="submit" disabled={busy || (!canEditActivity(log))}>{busy ? 'Saving…' : 'Save changes'}</button>
+    </form>
+  </div>;
+}
+
+function BottomDrawer({ action, logId, session, onUpdated, onDelete, onClose }: { action: Action; logId: string; session: Session; onUpdated: (patch: Partial<Pick<Log, 'note' | 'proofPath' | 'proofUrl'>>) => void; onDelete: (logId: string) => Promise<boolean>; onClose: () => void }) {
   const IconComponent = action.icon;
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState('');
@@ -1637,7 +1990,7 @@ function BottomDrawer({ action, logId, session, onUpdated, onDelete, onClose }: 
     if (signedProofError) {
       console.error('Proof preview link failed:', signedProofError);
     } else {
-      onUpdated({ proofUrl: signedProof.signedUrl });
+      onUpdated({ proofUrl: signedProof.signedUrl, proofPath: path });
     }
     setStatus('Proof attached');
   };

@@ -113,6 +113,15 @@ create table if not exists public.weekly_battles (
   is_active boolean not null default true
 );
 
+create table if not exists public.weekly_duel_bonuses (
+  week_start date primary key,
+  source_week_start date not null,
+  winner_id uuid not null references public.profiles(id) on delete cascade,
+  points integer not null default 50 check (points = 50),
+  created_at timestamptz not null default now(),
+  check (source_week_start = week_start - 7)
+);
+
 do $$
 begin
   if not exists (
@@ -175,6 +184,98 @@ as $$
   );
 $$;
 
+create or replace function public.award_weekly_duel_bonus(
+  p_week_start date,
+  p_week_start_at timestamptz,
+  p_previous_week_start date,
+  p_previous_week_start_at timestamptz,
+  p_week_start_offset_minutes integer,
+  p_previous_week_start_offset_minutes integer
+)
+returns table (winner_id uuid, points integer)
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  local_now timestamp without time zone;
+  local_week_start timestamp without time zone;
+  local_previous_week_start timestamp without time zone;
+  member_count integer;
+  member_ids uuid[];
+  totals bigint[];
+  existing_bonus public.weekly_duel_bonuses%rowtype;
+begin
+  if auth.uid() is null or not public.is_arena_member(auth.uid()) then
+    raise exception 'Only arena members can calculate weekly bonuses';
+  end if;
+  if p_week_start_offset_minutes not between -840 and 840
+     or p_previous_week_start_offset_minutes not between -840 and 840 then
+    raise exception 'Invalid timezone offset';
+  end if;
+
+  local_now := (now() at time zone 'UTC') - make_interval(mins => p_week_start_offset_minutes);
+  local_week_start := (p_week_start_at at time zone 'UTC') - make_interval(mins => p_week_start_offset_minutes);
+  local_previous_week_start := (p_previous_week_start_at at time zone 'UTC') - make_interval(mins => p_previous_week_start_offset_minutes);
+  if p_week_start <> date_trunc('week', local_now)::date
+     or local_week_start::date <> p_week_start
+     or local_week_start::time <> time '00:00'
+     or p_previous_week_start <> p_week_start - 7
+     or local_previous_week_start::date <> p_previous_week_start
+     or local_previous_week_start::time <> time '00:00' then
+    raise exception 'Bonus can only be calculated for the current and previous weeks';
+  end if;
+
+  select * into existing_bonus
+  from public.weekly_duel_bonuses
+  where week_start = p_week_start;
+  if found then
+    return query select existing_bonus.winner_id, existing_bonus.points;
+    return;
+  end if;
+
+  select count(*) into member_count from public.arena_members;
+  if member_count <> 2 then
+    raise exception 'Weekly bonuses require exactly two arena members';
+  end if;
+
+  select
+    array_agg(scored.user_id order by scored.total_points desc, scored.user_id),
+    array_agg(scored.total_points order by scored.total_points desc, scored.user_id)
+    into member_ids, totals
+  from (
+    select
+      members.user_id,
+      coalesce(sum(logs.points), 0)::bigint + coalesce(max(bonuses.points), 0)::bigint as total_points
+    from public.arena_members as members
+    left join public.activity_logs as logs
+      on logs.user_id = members.user_id
+      and logs.logged_at >= p_previous_week_start_at
+      and logs.logged_at < p_week_start_at
+    left join public.weekly_duel_bonuses as bonuses
+      on bonuses.week_start = p_previous_week_start
+      and bonuses.winner_id = members.user_id
+    group by members.user_id
+  ) as scored;
+
+  if totals[1] = totals[2] then
+    return;
+  end if;
+
+  insert into public.weekly_duel_bonuses (week_start, source_week_start, winner_id, points)
+  values (p_week_start, p_previous_week_start, member_ids[1], 50)
+  on conflict (week_start) do nothing;
+
+  return query
+    select bonuses.winner_id, bonuses.points
+    from public.weekly_duel_bonuses as bonuses
+    where bonuses.week_start = p_week_start;
+end;
+$$;
+
+revoke all on function public.award_weekly_duel_bonus(date, timestamptz, date, timestamptz, integer, integer) from public;
+grant execute on function public.award_weekly_duel_bonus(date, timestamptz, date, timestamptz, integer, integer) to authenticated;
+
 create or replace function public.respond_to_action_template_deletion(request_id uuid, approve boolean)
 returns void
 language plpgsql
@@ -234,6 +335,7 @@ alter table public.activity_reactions enable row level security;
 alter table public.activity_comments enable row level security;
 alter table public.notifications enable row level security;
 alter table public.weekly_battles enable row level security;
+alter table public.weekly_duel_bonuses enable row level security;
 
 drop policy if exists "Members can read profiles" on public.profiles;
 create policy "Members can read profiles"
@@ -301,8 +403,19 @@ drop policy if exists "Members can update own activity" on public.activity_logs;
 create policy "Members can update own activity"
   on public.activity_logs for update
   to authenticated
-  using (public.is_arena_member(auth.uid()) and user_id = auth.uid())
-  with check (public.is_arena_member(auth.uid()) and user_id = auth.uid());
+  using (
+    public.is_arena_member(auth.uid())
+    and user_id = auth.uid()
+    and logged_at >= now() - interval '15 minutes'
+  )
+  with check (
+    public.is_arena_member(auth.uid())
+    and user_id = auth.uid()
+    and logged_at >= now() - interval '15 minutes'
+  );
+
+revoke update on table public.activity_logs from public, anon, authenticated;
+grant update (note, proof_image_path) on table public.activity_logs to authenticated;
 
 drop policy if exists "Members can delete own activity" on public.activity_logs;
 create policy "Members can delete own activity"
@@ -401,6 +514,15 @@ create policy "Members can update battles"
   to authenticated
   using (public.is_arena_member(auth.uid()))
   with check (public.is_arena_member(auth.uid()));
+
+drop policy if exists "Members can read weekly duel bonuses" on public.weekly_duel_bonuses;
+create policy "Members can read weekly duel bonuses"
+  on public.weekly_duel_bonuses for select
+  to authenticated
+  using (public.is_arena_member(auth.uid()));
+
+grant select on public.weekly_duel_bonuses to authenticated;
+revoke insert, update, delete on public.weekly_duel_bonuses from public, anon, authenticated;
 
 insert into storage.buckets (id, name, public)
 values ('proofs', 'proofs', false)
