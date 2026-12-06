@@ -5,6 +5,7 @@ import {
   BadgeAlert,
   BarChart3,
   Bell,
+  BellOff,
   BookOpen,
   Brain,
   Check,
@@ -27,6 +28,7 @@ import {
   Smartphone,
   Sparkles,
   TimerReset,
+  Trash2,
   Trophy,
   Users,
   X,
@@ -96,6 +98,20 @@ type ActivityRow = {
   proof_image_path?: string | null;
   opponent_reaction?: Log['reaction'] | null;
   logged_at: string;
+};
+type ScoreEntry = {
+  id: string;
+  user_id: string;
+  points: number;
+};
+type ActionDeletionRequest = {
+  id: string;
+  action_template_id: string;
+  requested_by: string;
+  status: 'pending' | 'approved' | 'rejected';
+  responded_by?: string | null;
+  created_at: string;
+  responded_at?: string | null;
 };
 type DrawerState = {
   action: Action;
@@ -177,8 +193,10 @@ function App() {
 
     const { data: authListener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       if (active) {
-        setEntryLoaderVisible(true);
-        setEntryLoaderExiting(false);
+        if (_event === 'SIGNED_IN') {
+          setEntryLoaderVisible(true);
+          setEntryLoaderExiting(false);
+        }
         setSession(nextSession);
       }
     });
@@ -279,6 +297,7 @@ function ArenaApp({
   const [customActionOpen, setCustomActionOpen] = useState(false);
   const [availableActions, setAvailableActions] = useState<Action[]>(actions);
   const [logsLoading, setLogsLoading] = useState(true);
+  const [scoreEntries, setScoreEntries] = useState<ScoreEntry[]>([]);
   const [stake, setStake] = useState('Loser buys Saturday coffee.');
   const [stakeId, setStakeId] = useState<string | null>(null);
   const [stakeOpen, setStakeOpen] = useState(false);
@@ -287,21 +306,78 @@ function ArenaApp({
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [deletionRequests, setDeletionRequests] = useState<ActionDeletionRequest[]>([]);
+  const [deletionResponseBusyId, setDeletionResponseBusyId] = useState<string | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const [pullDistance, setPullDistance] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const pullStartY = useRef<number | null>(null);
+  const [now, setNow] = useState(() => new Date());
+  const [toastExiting, setToastExiting] = useState(false);
+  const weekStart = useMemo(() => getWeekStart(now), [now]);
+  const weekStartIso = weekStart.toISOString();
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) {
+      setToastExiting(false);
+      return;
+    }
+    setToastExiting(false);
+    const exitTimer = window.setTimeout(() => setToastExiting(true), 2740);
+    const removeTimer = window.setTimeout(() => setToast(''), 3000);
+    return () => {
+      window.clearTimeout(exitTimer);
+      window.clearTimeout(removeTimer);
+    };
+  }, [setToast, toast]);
 
   useEffect(() => {
     let active = true;
-    if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) return;
-    navigator.serviceWorker.ready.then((registration) => registration.pushManager.getSubscription()).then((subscription) => {
-      if (active) setPushEnabled(Boolean(subscription && Notification.permission === 'granted'));
-    }).catch((error: unknown) => console.error('Push subscription status check failed:', error));
+    const userId = session?.user.id;
+    if (!userId) {
+      setPushEnabled(false);
+      return () => {
+        active = false;
+      };
+    }
+    const syncPushStatus = async () => {
+      try {
+        const { data, error } = await supabase.from('push_subscriptions')
+          .select('id')
+          .eq('user_id', userId)
+          .limit(1);
+        if (error) {
+          console.error('Push subscription status check failed:', error);
+          if (active) setToast(`Could not check push status: ${error.message}`);
+          return;
+        }
+        if (active) setPushEnabled((data ?? []).length > 0);
+      } catch (error: unknown) {
+        console.error('Push subscription status check failed:', error);
+        if (active) {
+          const message = error instanceof Error ? error.message : String(error);
+          setToast(`Could not check push status: ${message}`);
+        }
+      }
+    };
+    const syncWhenVisible = () => {
+      if (document.visibilityState === 'visible') void syncPushStatus();
+    };
+    void syncPushStatus();
+    window.addEventListener('focus', syncWhenVisible);
+    document.addEventListener('visibilitychange', syncWhenVisible);
     return () => {
       active = false;
+      window.removeEventListener('focus', syncWhenVisible);
+      document.removeEventListener('visibilitychange', syncWhenVisible);
     };
-  }, []);
+  }, [session?.user.id]);
 
   useEffect(() => {
     let active = true;
@@ -425,6 +501,25 @@ function ArenaApp({
 
   useEffect(() => {
     let active = true;
+    supabase.from('activity_logs')
+      .select('id, user_id, points')
+      .gte('logged_at', weekStartIso)
+      .then(({ data, error }) => {
+        if (!active) return;
+        if (error) {
+          console.error('Weekly XP load failed:', error);
+          setToast(`Could not load weekly XP: ${error.message}`);
+          return;
+        }
+        setScoreEntries(data ?? []);
+      });
+    return () => {
+      active = false;
+    };
+  }, [refreshToken, setToast, weekStartIso]);
+
+  useEffect(() => {
+    let active = true;
     supabase.from('action_templates').select('id, title, icon, points, category').eq('is_archived', false).order('created_at', { ascending: true })
       .then(({ data, error }) => {
         if (!active) return;
@@ -447,6 +542,57 @@ function ArenaApp({
       active = false;
     };
   }, [refreshToken]);
+
+  useEffect(() => {
+    let active = true;
+    const loadDeletionRequests = async () => {
+      const { data, error } = await supabase.from('action_template_deletion_requests')
+        .select('id, action_template_id, requested_by, status, responded_by, created_at, responded_at')
+        .order('created_at', { ascending: false })
+        .limit(50);
+      if (!active) return;
+      if (error) {
+        console.error('Custom action deletion requests load failed:', error);
+        setToast(`Could not load custom action approvals: ${error.message}`);
+        return;
+      }
+      setDeletionRequests((current) => {
+        const merged = new Map(current.map((request) => [request.id, request]));
+        (data ?? []).forEach((request) => merged.set(request.id, request as ActionDeletionRequest));
+        return Array.from(merged.values()).sort((left, right) => right.created_at.localeCompare(left.created_at)).slice(0, 50);
+      });
+    };
+    void loadDeletionRequests();
+
+    const channel = supabase.channel(`custom-action-deletions-${session.user.id}`)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'action_template_deletion_requests' }, (payload) => {
+        const request = payload.new as ActionDeletionRequest;
+        setDeletionRequests((current) => current.some((item) => item.id === request.id) ? current : [request, ...current]);
+      })
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'action_template_deletion_requests' }, (payload) => {
+        const request = payload.new as ActionDeletionRequest;
+        const actionTitle = availableActions.find((action) => action.id === request.action_template_id)?.title ?? 'Custom action';
+        setDeletionRequests((current) => current.map((item) => item.id === request.id ? request : item));
+        if (request.status === 'approved') {
+          setAvailableActions((current) => current.filter((action) => action.id !== request.action_template_id));
+        }
+        if (request.requested_by === session.user.id && request.status !== 'pending') {
+          setToast(request.status === 'approved'
+            ? `${actionTitle} was removed after approval`
+            : `Your request to remove ${actionTitle} was declined`);
+        }
+      })
+      .subscribe((status) => {
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          console.error('Custom action deletion request subscription failed:', status);
+        }
+      });
+
+    return () => {
+      active = false;
+      void supabase.removeChannel(channel);
+    };
+  }, [availableActions, session.user.id, setToast]);
 
   useEffect(() => {
     let active = true;
@@ -560,6 +706,11 @@ function ArenaApp({
       .channel('arena-activity-feed')
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'activity_logs' }, (payload) => {
         const row = payload.new as ActivityRow;
+        if (new Date(row.logged_at).getTime() >= new Date(weekStartIso).getTime()) {
+          setScoreEntries((current) => current.some((entry) => entry.id === row.id)
+            ? current
+            : [...current, { id: row.id, user_id: row.user_id, points: row.points }]);
+        }
         if (row.user_id === session.user.id) return;
         setLogs((current) => {
           if (current.some((log) => log.id === row.id)) return current;
@@ -590,7 +741,7 @@ function ArenaApp({
     return () => {
       void supabase.removeChannel(channel);
     };
-  }, [profiles, session.user.id, setLogs]);
+  }, [profiles, session.user.id, setLogs, weekStartIso]);
 
   const reactToLog = async (logId: string, reaction: Reaction) => {
     const currentLog = logs.find((log) => log.id === logId);
@@ -643,16 +794,22 @@ function ArenaApp({
   };
 
   const scores = useMemo(() => {
-    const you = logs.filter((log) => log.isOwn).reduce((total, log) => total + log.points, 0);
-    const maya = logs.filter((log) => !log.isOwn).reduce((total, log) => total + log.points, 0);
+    const you = scoreEntries.filter((entry) => entry.user_id === session.user.id).reduce((total, entry) => total + entry.points, 0);
+    const maya = scoreEntries.filter((entry) => entry.user_id !== session.user.id).reduce((total, entry) => total + entry.points, 0);
     return { you, maya };
-  }, [logs]);
+  }, [scoreEntries, session.user.id]);
   const lead = scores.you - scores.maya;
   const scoreTotal = Math.abs(scores.you) + Math.abs(scores.maya);
-  const youWidth = scoreTotal === 0 ? '50%' : `${Math.round((Math.max(scores.you, 0) / scoreTotal) * 100)}%`;
+  const youWidth = scoreTotal === 0 ? '50%' : `${Math.round(((scores.you - scores.maya + scoreTotal) / (2 * scoreTotal)) * 100)}%`;
   const ownName = profile?.username ?? session.user.email ?? 'You';
   const opponent = Object.values(profiles).find((candidate) => candidate.id !== session.user.id);
   const opponentName = opponent?.username ?? 'Opponent';
+  const pendingDeletionIds = useMemo(
+    () => new Set(deletionRequests.filter((request) => request.status === 'pending').map((request) => request.action_template_id)),
+    [deletionRequests],
+  );
+  const incomingDeletionRequest = deletionRequests.find((request) => request.status === 'pending' && request.requested_by !== session.user.id);
+  const incomingDeletionAction = availableActions.find((action) => action.id === incomingDeletionRequest?.action_template_id);
 
   const sendPushNotification = async (recipientUserId: string | undefined, type: NotificationRecord['type'], title: string, body: string, activityId?: string, icon = '/sparq-logo.jpg') => {
     if (!recipientUserId || recipientUserId === session.user.id) return;
@@ -704,11 +861,14 @@ function ArenaApp({
       comments: [],
       reactionCounts: { respect: 0, proof: 0, rip: 0 },
     }, ...current]);
+    setScoreEntries((current) => current.some((entry) => entry.id === data.id)
+      ? current
+      : [...current, { id: data.id, user_id: data.user_id, points: data.points }]);
     setDrawer({ action, logId: data.id });
     void sendPushNotification(opponent?.id, 'log', `${ownName} logged an activity`, `${action.title} · ${action.points > 0 ? '+' : ''}${action.points} XP`, data.id, profile?.avatarUrl);
   };
 
-  const createCustomAction = async (title: string, points: number) => {
+  const createCustomAction = async (title: string, points: number): Promise<void> => {
     const category = points < 0 ? 'zombie' : 'productivity';
     const { data, error } = await supabase.from('action_templates').insert({
       title,
@@ -734,43 +894,160 @@ function ArenaApp({
     };
 
     setAvailableActions((current) => [...current, createdAction]);
-    setCustomActionOpen(false);
     setToast(`${title} added to Sparq`);
   };
 
-  const enablePush = async () => {
-    if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
-      setToast('Push notifications are not supported here. Install the PWA over HTTPS.');
+  const requestCustomActionDeletion = async (action: Action) => {
+    if (!action.id) return;
+    if (!opponent) {
+      setToast('Your partner is not available yet.');
       return;
     }
-    const publicKey = import.meta.env.VITE_VAPID_PUBLIC_KEY;
-    if (!publicKey) {
-      setToast('Push is not configured yet. Add VITE_VAPID_PUBLIC_KEY.');
+    if (pendingDeletionIds.has(action.id)) {
+      setToast('A deletion request is already waiting for approval.');
       return;
     }
-    const permission = await Notification.requestPermission();
-    if (permission !== 'granted') {
-      setToast('Notifications are blocked. Enable them in your phone settings.');
-      return;
-    }
-    const registration = await navigator.serviceWorker.ready;
-    const subscription = await registration.pushManager.getSubscription()
-      ?? await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(publicKey) });
-    const { error } = await supabase.from('push_subscriptions').upsert({
-      user_id: session.user.id,
-      endpoint: subscription.endpoint,
-      subscription: subscription.toJSON(),
-      user_agent: navigator.userAgent,
-      updated_at: new Date().toISOString(),
-    }, { onConflict: 'endpoint' });
+    const { data, error } = await supabase.from('action_template_deletion_requests')
+      .insert({ action_template_id: action.id, requested_by: session.user.id })
+      .select('id, action_template_id, requested_by, status, responded_by, created_at, responded_at')
+      .single();
     if (error) {
-      console.error('Push subscription save failed:', error);
-      setToast(`Could not enable notifications: ${error.message}`);
+      console.error('Custom action deletion request failed:', error);
+      setToast(error.code === '23505'
+        ? 'A deletion request is already waiting for approval.'
+        : `Could not request deletion: ${error.message}`);
       return;
     }
-    setPushEnabled(true);
-    setToast('Push notifications enabled');
-    window.setTimeout(() => setToast(''), 2600);
+    const request = data as ActionDeletionRequest;
+    setDeletionRequests((current) => current.some((item) => item.id === request.id) ? current : [request, ...current]);
+    setToast(`Asked ${opponentName} to approve removing ${action.title}`);
+  };
+
+  const respondToCustomActionDeletion = async (request: ActionDeletionRequest, approve: boolean) => {
+    setDeletionResponseBusyId(request.id);
+    const { error } = await supabase.rpc('respond_to_action_template_deletion', {
+      request_id: request.id,
+      approve,
+    });
+    setDeletionResponseBusyId(null);
+    if (error) {
+      console.error('Custom action deletion response failed:', error);
+      setToast(`Could not respond to deletion request: ${error.message}`);
+      return;
+    }
+    const status = approve ? 'approved' : 'rejected';
+    const resolvedRequest = { ...request, status, responded_by: session.user.id, responded_at: new Date().toISOString() } satisfies ActionDeletionRequest;
+    setDeletionRequests((current) => current.map((item) => item.id === request.id ? resolvedRequest : item));
+    const actionTitle = availableActions.find((action) => action.id === request.action_template_id)?.title ?? 'Custom action';
+    if (approve) {
+      setAvailableActions((current) => current.filter((action) => action.id !== request.action_template_id));
+      setToast(`${actionTitle} removed with both users’ approval`);
+    } else {
+      setToast(`Deletion request for ${actionTitle} declined`);
+    }
+  };
+
+  const enablePush = async () => {
+    if (pushBusy) return;
+    setPushBusy(true);
+    try {
+      if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+        setToast('Push notifications are not supported here. Install the PWA over HTTPS.');
+        return;
+      }
+      const publicKey = import.meta.env.VITE_VAPID_PUBLIC_KEY;
+      if (!publicKey) {
+        setToast('Push is not configured yet. Add VITE_VAPID_PUBLIC_KEY.');
+        return;
+      }
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') {
+        setToast('Notifications are blocked. Enable them in your phone settings.');
+        return;
+      }
+      const registration = await navigator.serviceWorker.ready;
+      const subscription = await registration.pushManager.getSubscription()
+        ?? await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(publicKey) });
+      const { error } = await supabase.from('push_subscriptions').upsert({
+        user_id: session.user.id,
+        endpoint: subscription.endpoint,
+        subscription: subscription.toJSON(),
+        user_agent: navigator.userAgent,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: 'endpoint' });
+      if (error) {
+        console.error('Push subscription save failed:', error);
+        setToast(`Could not enable notifications: ${error.message}`);
+        return;
+      }
+      setPushEnabled(true);
+      setToast('Push notifications enabled');
+    } catch (error: unknown) {
+      console.error('Push enable failed:', error);
+      const message = error instanceof Error ? error.message : String(error);
+      setToast(`Could not enable notifications: ${message}`);
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const disablePush = async () => {
+    if (pushBusy) return;
+    const userId = session?.user.id;
+    if (!userId) {
+      setToast('Sign in to manage push notifications.');
+      return;
+    }
+    setPushBusy(true);
+    try {
+      const { error } = await supabase.from('push_subscriptions')
+        .delete()
+        .eq('user_id', userId)
+        .select('id');
+      if (error) {
+        console.error('Push subscription removal failed:', error);
+        setToast(`Could not disable notifications: ${error.message}`);
+        return;
+      }
+
+      setPushEnabled(false);
+      const { data: remainingSubscriptions, error: verifyError } = await supabase.from('push_subscriptions')
+        .select('id')
+        .eq('user_id', userId)
+        .limit(1);
+      if (verifyError) {
+        console.error('Push subscription removal verification failed:', verifyError);
+        setToast(`Push was disabled, but could not verify the account status: ${verifyError.message}`);
+        return;
+      }
+      if ((remainingSubscriptions ?? []).length > 0) {
+        setPushEnabled(true);
+        setToast('Could not disable push: active subscriptions remain on your account.');
+        return;
+      }
+
+      if ('serviceWorker' in navigator && 'PushManager' in window) {
+        try {
+          const registration = await navigator.serviceWorker.ready;
+          const subscription = await registration.pushManager.getSubscription();
+          if (subscription && !await subscription.unsubscribe()) {
+            setToast('Push was disabled for your account, but this browser subscription could not be removed.');
+            return;
+          }
+        } catch (error: unknown) {
+          console.error('Local push subscription cleanup failed:', error);
+          setToast('Push was disabled for your account, but this browser subscription could not be removed.');
+          return;
+        }
+      }
+      setToast('Push notifications disabled for your account');
+    } catch (error: unknown) {
+      console.error('Push disable failed:', error);
+      const message = error instanceof Error ? error.message : String(error);
+      setToast(`Could not disable notifications: ${message}`);
+    } finally {
+      setPushBusy(false);
+    }
   };
 
   const sendPing = async () => {
@@ -787,7 +1064,35 @@ function ArenaApp({
       return;
     }
     setToast(`Wake-up ping sent to ${opponentName}`);
-    window.setTimeout(() => setToast(''), 2600);
+  };
+
+  const deleteActivityLog = async (logId: string) => {
+    const { data: row, error: loadError } = await supabase.from('activity_logs')
+      .select('proof_image_path')
+      .eq('id', logId)
+      .eq('user_id', session.user.id)
+      .single();
+    if (loadError) {
+      console.error('Activity log deletion lookup failed:', loadError);
+      setToast(`Could not delete log: ${loadError.message}`);
+      return false;
+    }
+    const { error } = await supabase.from('activity_logs').delete().eq('id', logId).eq('user_id', session.user.id);
+    if (error) {
+      console.error('Activity log deletion failed:', error);
+      setToast(`Could not delete log: ${error.message}`);
+      return false;
+    }
+    setLogs((current) => current.filter((log) => log.id !== logId));
+    setScoreEntries((current) => current.filter((entry) => entry.id !== logId));
+    if (row.proof_image_path) {
+      const { error: proofError } = await supabase.storage.from('proofs').remove([row.proof_image_path]);
+      if (proofError) {
+        console.error('Deleted log proof cleanup failed:', proofError);
+        setToast(`Log deleted, but its proof could not be removed: ${proofError.message}`);
+      }
+    }
+    return true;
   };
 
   const markNotificationRead = async (id: string) => {
@@ -831,9 +1136,7 @@ function ArenaApp({
   };
 
   const saveStake = async (description: string) => {
-    const weekStart = new Date();
-    weekStart.setDate(weekStart.getDate() - ((weekStart.getDay() + 6) % 7));
-    const dateValue = weekStart.toISOString().slice(0, 10);
+    const dateValue = `${weekStart.getFullYear()}-${String(weekStart.getMonth() + 1).padStart(2, '0')}-${String(weekStart.getDate()).padStart(2, '0')}`;
     const query = stakeId
       ? supabase.from('weekly_battles').update({ stake_description: description }).eq('id', stakeId).select('id, stake_description').single()
       : supabase.from('weekly_battles').insert({ week_start: dateValue, stake_description: description, is_active: true }).select('id, stake_description').single();
@@ -856,7 +1159,7 @@ function ArenaApp({
         <div className="wordmark"><SparqLogo /><span>SPARQ</span></div>
         <div className="notification-anchor">
           <button className="icon-btn notification-trigger" onClick={() => { setNotificationsOpen((open) => !open); setMenuOpen(false); }} aria-label="Open notifications" aria-expanded={notificationsOpen}><Bell size={18} />{notifications.some((notification) => !notification.readAt) && <span className="notification-dot" />}</button>
-          {notificationsOpen && <NotificationMenu notifications={notifications} profiles={profiles} pushEnabled={pushEnabled} onEnablePush={enablePush} onMarkRead={markNotificationRead} onMarkAllRead={markAllNotificationsRead} onClose={() => setNotificationsOpen(false)} />}
+          {notificationsOpen && <NotificationMenu notifications={notifications} profiles={profiles} pushEnabled={pushEnabled} pushBusy={pushBusy} onEnablePush={enablePush} onDisablePush={disablePush} onMarkRead={markNotificationRead} onMarkAllRead={markAllNotificationsRead} onClose={() => setNotificationsOpen(false)} />}
         </div>
       </header>
       <aside className={`sidebar ${menuOpen ? 'is-open' : ''}`}>
@@ -869,19 +1172,20 @@ function ArenaApp({
       </aside>
 
       <main className="main">
-        <div className="topline"><div><span className="section-tag">Tuesday / Week 41</span><h1>{activeNav === 'Sparq' ? 'Stay awake.' : activeNav === 'Shared feed' ? 'Shared log.' : 'Know your patterns.'}</h1></div><div className="topline-actions"><span className={`live-badge ${connection}`}><span />{connection === 'connected' ? 'LIVE SYNC' : connection === 'offline' ? 'OFFLINE' : 'CONNECTING'}</span><button className="icon-btn" onClick={() => setGuideOpen(true)} aria-label="Open Sparq guide"><CircleHelp size={18} /></button><div className="avatar you">{profile?.avatarUrl ? <img src={profile.avatarUrl} alt="" /> : initials(profile?.username ?? session.user.email ?? 'P')}</div></div></div>
+        <div className="topline"><div><span className="section-tag">{now.toLocaleDateString(undefined, { weekday: 'long' })} / Week {getIsoWeekNumber(now)}</span><h1>{activeNav === 'Sparq' ? 'Stay awake.' : activeNav === 'Shared feed' ? 'Shared log.' : 'Know your patterns.'}</h1></div><div className="topline-actions"><span className={`live-badge ${connection}`}><span />{connection === 'connected' ? 'LIVE SYNC' : connection === 'offline' ? 'OFFLINE' : 'CONNECTING'}</span><button className="icon-btn" onClick={() => setGuideOpen(true)} aria-label="Open Sparq guide"><CircleHelp size={18} /></button><div className="avatar you">{profile?.avatarUrl ? <img src={profile.avatarUrl} alt="" /> : initials(profile?.username ?? session.user.email ?? 'P')}</div></div></div>
 
-        {activeNav === 'Sparq' && <ArenaView actions={availableActions} logs={logs} logsLoading={logsLoading} scores={scores} lead={lead} youWidth={youWidth} stake={stake} ownName={ownName} opponentName={opponentName} ownAvatarUrl={profile?.avatarUrl} opponentAvatarUrl={opponent?.avatarUrl} onLog={logAction} onOpenCustom={() => setCustomActionOpen(true)} onEditStake={() => setStakeOpen(true)} />}
+        {activeNav === 'Sparq' && <ArenaView actions={availableActions} logs={logs} logsLoading={logsLoading} scores={scores} lead={lead} youWidth={youWidth} stake={stake} now={now} ownName={ownName} opponentName={opponentName} ownAvatarUrl={profile?.avatarUrl} opponentAvatarUrl={opponent?.avatarUrl} pendingDeletionIds={pendingDeletionIds} onLog={logAction} onOpenCustom={() => setCustomActionOpen(true)} onRequestCustomActionDeletion={requestCustomActionDeletion} onEditStake={() => setStakeOpen(true)} onViewFeed={() => setActiveNav('Shared feed')} />}
         {activeNav === 'Shared feed' && <FeedView logs={logs} logsLoading={logsLoading} onReaction={reactToLog} onComment={commentOnLog} />}
         {activeNav === 'Zombie autopsy' && <StatsView logs={logs} scores={scores} />}
       </main>
-      {drawer && <BottomDrawer action={drawer.action} logId={drawer.logId} session={session} onUpdated={(patch) => setLogs((current) => current.map((log) => log.id === drawer.logId ? { ...log, ...patch } : log))} onClose={() => setDrawer(null)} />}
+      {drawer && <BottomDrawer key={drawer.logId} action={drawer.action} logId={drawer.logId} session={session} onUpdated={(patch) => setLogs((current) => current.map((log) => log.id === drawer.logId ? { ...log, ...patch } : log))} onDelete={deleteActivityLog} onClose={() => setDrawer(null)} />}
       {profileOpen && profile && <ProfileModal profile={profile} session={session} onSaved={(nextProfile) => { setProfile(nextProfile); setProfiles((current) => ({ ...current, [nextProfile.id]: nextProfile })); setProfileOpen(false); }} onClose={() => setProfileOpen(false)} />}
       {customActionOpen && <CreateActionModal onCreate={createCustomAction} onClose={() => setCustomActionOpen(false)} />}
+      {incomingDeletionRequest && <ActionDeletionApprovalModal actionTitle={incomingDeletionAction?.title ?? 'Custom action'} requesterName={profiles[incomingDeletionRequest.requested_by]?.username ?? 'Your partner'} busy={deletionResponseBusyId === incomingDeletionRequest.id} onRespond={(approve) => respondToCustomActionDeletion(incomingDeletionRequest, approve)} />}
       {stakeOpen && <StakeModal initialValue={stake} onSave={saveStake} onClose={() => setStakeOpen(false)} />}
       {guideOpen && <GuideModal onClose={() => setGuideOpen(false)} />}
       {reactionPop && <ReactionPopModal key={reactionPop.id} reaction={reactionPop.reaction} onClose={() => setReactionPop(null)} />}
-      {toast && <div className="toast"><Check size={16} />{toast}</div>}
+      {toast && <div key={toast} className={`toast ${toastExiting ? 'is-exiting' : ''}`}><Check size={16} />{toast}</div>}
     </div>
   );
 }
@@ -920,11 +1224,26 @@ function ReactionPopModal({ reaction, onClose }: { reaction: Reaction; onClose: 
   return <div className={`reaction-pop-modal ${reaction}`} role="dialog" aria-label={details.title} onClick={onClose}><div className="reaction-pop-card" onClick={(event) => event.stopPropagation()}><button type="button" className="reaction-pop-close" onClick={onClose} aria-label="Close reaction animation"><X size={18} /></button><div className="reaction-pop-stage">{showShockwave && <span className="reaction-shockwave" />}{Array.from({ length: 8 }, (_, index) => <span className={`reaction-spark spark-${index + 1}`} key={index} />)}<div className="reaction-pop-hero" key={`${reaction}-${cycle}-${frame}`}><ReactionSequenceVisual reaction={reaction} frame={frame} size={iconSize} /></div></div><h3>{details.title}</h3><p>{details.subtitle}</p></div></div>;
 }
 
-function NotificationMenu({ notifications, profiles, pushEnabled, onEnablePush, onMarkRead, onMarkAllRead, onClose }: { notifications: NotificationRecord[]; profiles: Record<string, Profile>; pushEnabled: boolean; onEnablePush: () => void; onMarkRead: (id: string) => void; onMarkAllRead: () => void; onClose: () => void }) {
+function ActionDeletionApprovalModal({ actionTitle, requesterName, busy, onRespond }: { actionTitle: string; requesterName: string; busy: boolean; onRespond: (approve: boolean) => Promise<void> }) {
+  return <div className="profile-modal-backdrop action-deletion-backdrop" role="presentation">
+    <section className="profile-modal action-deletion-modal" role="alertdialog" aria-modal="true" aria-labelledby="action-deletion-title">
+      <div className="action-deletion-icon"><Trash2 size={18} /></div>
+      <span className="eyebrow">PARTNER APPROVAL</span>
+      <h2 id="action-deletion-title">Remove “{actionTitle}”?</h2>
+      <p>{requesterName} requested removal of this shared custom action. It will disappear for both users, but past activity logs will remain.</p>
+      <div className="action-deletion-controls">
+        <button type="button" className="outline-btn" onClick={() => onRespond(false)} disabled={busy}>{busy ? 'Saving…' : 'Reject request'}</button>
+        <button type="button" className="delete-confirm-submit" onClick={() => onRespond(true)} disabled={busy}>{busy ? 'Saving…' : 'Approve removal'}</button>
+      </div>
+    </section>
+  </div>;
+}
+
+function NotificationMenu({ notifications, profiles, pushEnabled, pushBusy, onEnablePush, onDisablePush, onMarkRead, onMarkAllRead, onClose }: { notifications: NotificationRecord[]; profiles: Record<string, Profile>; pushEnabled: boolean; pushBusy: boolean; onEnablePush: () => void; onDisablePush: () => void; onMarkRead: (id: string) => void; onMarkAllRead: () => void; onClose: () => void }) {
   const unreadCount = notifications.filter((notification) => !notification.readAt).length;
   return <section className="notification-menu" role="dialog" aria-label="Notifications" onClick={(event) => event.stopPropagation()}>
     <div className="notification-menu-header"><div><span className="eyebrow">ACTIVITY CENTER</span><h2>Notifications{unreadCount > 0 && <span>{unreadCount}</span>}</h2></div><button type="button" className="icon-btn" onClick={onClose} aria-label="Close notifications"><X size={17} /></button></div>
-    <div className="notification-menu-actions"><button type="button" className={`notification-push-btn ${pushEnabled ? 'is-enabled' : ''}`} onClick={onEnablePush}><Bell size={14} />{pushEnabled ? 'Push enabled' : 'Enable push'}</button><button type="button" className="notification-read-btn" onClick={onMarkAllRead} disabled={unreadCount === 0}>Mark all read</button></div>
+    <div className="notification-menu-actions"><button type="button" className={`notification-push-btn ${pushEnabled ? 'is-enabled' : ''}`} onClick={pushEnabled ? onDisablePush : onEnablePush} disabled={pushBusy} aria-busy={pushBusy} aria-label={pushBusy ? (pushEnabled ? 'Disabling push notifications' : 'Enabling push notifications') : (pushEnabled ? 'Disable push notifications' : 'Enable push notifications')}><>{pushEnabled ? <BellOff size={14} /> : <Bell size={14} />}{pushBusy ? (pushEnabled ? 'Disabling…' : 'Enabling…') : (pushEnabled ? 'Disable push' : 'Enable push')}</></button><button type="button" className="notification-read-btn" onClick={onMarkAllRead} disabled={unreadCount === 0}>Mark all read</button></div>
     <div className="notification-list">{notifications.length === 0 ? <p className="notification-empty">No updates yet. Your partner’s activity will appear here.</p> : notifications.map((notification) => {
       const reactionName = notification.body.toLowerCase().startsWith('proof') ? 'proof' : notification.body.toLowerCase() === 'rip' ? 'rip' : 'respect';
       const icon = notification.type === 'reaction' ? notification.iconUrl ?? `/reaction-${reactionName}.svg` : profiles[notification.actorUserId]?.avatarUrl ?? '/sparq-logo.jpg';
@@ -1077,6 +1396,29 @@ function formatRelativeTime(timestamp: string): string {
   return `${Math.floor(elapsedHours / 24)} day ago`;
 }
 
+function getWeekStart(date: Date): Date {
+  const start = new Date(date);
+  start.setHours(0, 0, 0, 0);
+  start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+  return start;
+}
+
+function getIsoWeekNumber(date: Date): number {
+  const utcDate = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  utcDate.setUTCDate(utcDate.getUTCDate() + 4 - (utcDate.getUTCDay() || 7));
+  const yearStart = new Date(Date.UTC(utcDate.getUTCFullYear(), 0, 1));
+  return Math.ceil(((utcDate.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
+}
+
+function formatResetCountdown(now: Date): string {
+  const nextReset = getWeekStart(now);
+  nextReset.setDate(nextReset.getDate() + 7);
+  const remaining = Math.max(0, nextReset.getTime() - now.getTime());
+  const days = Math.floor(remaining / 86_400_000);
+  const hours = Math.floor((remaining % 86_400_000) / 3_600_000);
+  return `${days}d ${String(hours).padStart(2, '0')}h`;
+}
+
 function CreateActionModal({ onCreate, onClose }: { onCreate: (title: string, points: number) => Promise<void>; onClose: () => void }) {
   const [title, setTitle] = useState('');
   const [points, setPoints] = useState(15);
@@ -1088,9 +1430,10 @@ function CreateActionModal({ onCreate, onClose }: { onCreate: (title: string, po
     setSaving(true);
     await onCreate(title.trim(), kind === 'positive' ? Math.abs(points) : -Math.abs(points));
     setSaving(false);
+    onClose();
   };
 
-  return <div className="profile-modal-backdrop" role="dialog" aria-modal="true" aria-label="Create custom action" onClick={onClose}><form className="profile-modal" onSubmit={submit} onClick={(event) => event.stopPropagation()}><div className="profile-modal-header"><div><span className="eyebrow">CUSTOM TILE</span><h2>Add an action</h2></div><button type="button" className="icon-btn" onClick={onClose} aria-label="Close custom action editor"><X size={18} /></button></div><label>Title<input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="e.g. Phone-free morning" maxLength={32} required /></label><label>Type<select value={kind} onChange={(event) => setKind(event.target.value as 'positive' | 'negative')}><option value="positive">Deliberate act</option><option value="negative">Zombie slip-up</option></select></label><label>XP value<input type="number" min={1} max={100} value={points} onChange={(event) => setPoints(Number(event.target.value))} required /></label><button className="auth-submit" type="submit" disabled={saving}>{saving ? 'Adding…' : 'Add to Sparq'}</button></form></div>;
+  return <div className="profile-modal-backdrop" role="dialog" aria-modal="true" aria-label="Create custom action" onClick={onClose}><form className="profile-modal" onSubmit={submit} onClick={(event) => event.stopPropagation()}><div className="profile-modal-header"><div><span className="eyebrow">CUSTOM TILE</span><h2>Add an action</h2></div><button type="button" className="icon-btn" onClick={onClose} disabled={saving} aria-label="Close custom action editor"><X size={18} /></button></div><label>Title<input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="e.g. Phone-free morning" maxLength={32} required /></label><label>Type<select value={kind} onChange={(event) => setKind(event.target.value as 'positive' | 'negative')}><option value="positive">Deliberate act</option><option value="negative">Zombie slip-up</option></select></label><label>XP value<input type="number" min={1} max={100} value={points} onChange={(event) => setPoints(Number(event.target.value))} required /></label><button className="auth-submit" type="submit" disabled={saving}>{saving ? 'Adding…' : 'Add to Sparq'}</button></form></div>;
 }
 
 function StakeModal({ initialValue, onSave, onClose }: { initialValue: string; onSave: (value: string) => Promise<void>; onClose: () => void }) {
@@ -1122,16 +1465,16 @@ function AuthScreen({ error, onError }: { error: string; onError: (message: stri
   return <div className="auth-shell"><div className="auth-card"><div className="auth-brand"><div className="wordmark">  <SparqLogo /><span>SPARQ</span></div><span className="brand-kicker">SPARQ SYSTEM</span></div><span className="eyebrow">PRIVATE TWO-PLAYER SPARQ</span><h1>Stay awake.</h1><p className="auth-intro">Sign in to enter your shared accountability space.</p><form onSubmit={submit}><label>Email<><span className="auth-input"><Mail size={16} /><input type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@example.com" required /></span></></label><label>Password<><span className="auth-input"><LockKeyhole size={16} /><input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Your password" required /></span></></label>{error && <p className="auth-error" role="alert">{error}</p>}<button className="auth-submit" type="submit" disabled={submitting}><LogIn size={16} />{submitting ? 'Entering…' : 'Enter Sparq'}</button></form><p className="auth-footnote">Access is limited to the two invited players.</p></div></div>;
 }
 
-function ArenaView({ actions, logs, logsLoading, scores, lead, youWidth, stake, ownName, opponentName, ownAvatarUrl, opponentAvatarUrl, onLog, onOpenCustom, onEditStake }: { actions: Action[]; logs: Log[]; logsLoading: boolean; scores: { you: number; maya: number }; lead: number; youWidth: string; stake: string; ownName: string; opponentName: string; ownAvatarUrl?: string; opponentAvatarUrl?: string; onLog: (action: Action) => void; onOpenCustom: () => void; onEditStake: () => void }) {
+function ArenaView({ actions, logs, logsLoading, scores, lead, youWidth, stake, now, ownName, opponentName, ownAvatarUrl, opponentAvatarUrl, pendingDeletionIds, onLog, onOpenCustom, onRequestCustomActionDeletion, onEditStake, onViewFeed }: { actions: Action[]; logs: Log[]; logsLoading: boolean; scores: { you: number; maya: number }; lead: number; youWidth: string; stake: string; now: Date; ownName: string; opponentName: string; ownAvatarUrl?: string; opponentAvatarUrl?: string; pendingDeletionIds: Set<string>; onLog: (action: Action) => void; onOpenCustom: () => void; onRequestCustomActionDeletion: (action: Action) => void; onEditStake: () => void; onViewFeed: () => void }) {
   const positives = actions.filter((action) => action.kind === 'positive');
   const negatives = actions.filter((action) => action.kind === 'negative');
   return <div className="arena-view">
-    <section className="stake-banner"><div className="stake-copy"><span className="eyebrow">WEEKLY STAKE / ACTIVE</span><h2>{stake}</h2><p>Resets in <strong>4d 07h</strong> · Keep it clean.</p></div><div className="stake-actions"><button className="stake-edit" onClick={onEditStake}>Edit</button><div className="stake-badge"><Trophy size={18} /><span>WEEK 41</span></div></div></section>
+    <section className="stake-banner"><div className="stake-copy"><span className="eyebrow">WEEKLY STAKE / ACTIVE</span><h2>{stake}</h2><p>Resets in <strong>{formatResetCountdown(now)}</strong> · Keep it clean.</p></div><div className="stake-actions"><button className="stake-edit" onClick={onEditStake}>Edit</button><div className="stake-badge"><Trophy size={18} /><span>WEEK {getIsoWeekNumber(now)}</span></div></div></section>
     <section className="duel-card"><div className="duel-heading"><div><span className="eyebrow">THE WEEKLY DUEL</span><h2>Who is more awake?</h2></div><span className="duel-status"><span />{opponentName} IS ONLINE</span></div><div className="score-row"><div className="score-block"><span className="avatar you">{ownAvatarUrl ? <img src={ownAvatarUrl} alt="" /> : initials(ownName)}</span><div><span className="score-name">{ownName}</span><strong>{scores.you}<small> XP</small></strong></div></div><div className="score-center"><span>NET XP</span><strong>{lead >= 0 ? '+' : ''}{lead}</strong></div><div className="score-block right"><div><span className="score-name">{opponentName}</span><strong>{scores.maya}<small> XP</small></strong></div><span className="avatar maya">{opponentAvatarUrl ? <img src={opponentAvatarUrl} alt="" /> : initials(opponentName)}</span></div></div><div className="tug-track"><div className="tug-you" style={{ width: youWidth }} /></div><div className="tug-labels"><span>{ownName} <b>{scores.you}</b></span><span>{opponentName} <b>{scores.maya}</b></span></div></section>
-    <div className="action-heading"><div><span className="eyebrow">TAP TO LOG</span><h2>Make a move</h2></div><span className="action-hint"><Sparkles size={14} /> 1 tap = instant log</span></div>
-    <section className="action-section"><div className="action-label positive-label"><span className="label-line" />DELIBERATE ACTS <span className="xp-key">+ XP</span></div><div className="action-grid">{positives.map((action) => <ActionTile key={action.id ?? action.title} action={action} onClick={onLog} />)}<button className="action-tile custom-tile" onClick={onOpenCustom}><span className="custom-icon"><Plus size={22} /></span><strong>Custom log</strong><small>Make your own tile</small></button></div></section>
-    <section className="action-section"><div className="action-label negative-label"><span className="label-line" />ZOMBIE SLIP-UPS <span className="xp-key">- XP</span></div><div className="action-grid negative-grid">{negatives.map((action) => <ActionTile key={action.id ?? action.title} action={action} onClick={onLog} />)}</div></section>
-    <div className="below-grid"><section className="panel clean-day"><div className="panel-icon"><Shield size={19} /></div><div><span className="eyebrow">DAILY IGNITION</span><h3>Clean day shield</h3><p>Log 3 good actions with no slips to activate tomorrow.</p></div><div className="progress-ring"><strong>2/3</strong></div></section><section className="panel mini-feed"><div className="panel-title"><span className="eyebrow">RECENT MOVES</span><button>View feed <ArrowUpRight size={14} /></button></div>{logsLoading ? <MiniFeedSkeleton /> : logs.slice(0, 3).map((log) => <MiniLog key={log.id} log={log} />)}</section></div>
+    <div className="action-heading"><div><span className="eyebrow">TAP TO LOG</span><h2>Make a move</h2></div><span className="action-hint"><Sparkles size={14} /> Review and confirm each log</span></div>
+    <section className="action-section"><div className="action-label positive-label"><span className="label-line" />DELIBERATE ACTS <span className="xp-key">+ XP</span></div><div className="action-grid">{positives.map((action) => <ActionTile key={action.id ?? action.title} action={action} onClick={onLog} onRequestDelete={action.id ? onRequestCustomActionDeletion : undefined} deletionPending={action.id ? pendingDeletionIds.has(action.id) : false} />)}<button className="action-tile custom-tile" onClick={onOpenCustom}><span className="custom-icon"><Plus size={22} /></span><strong>Custom log</strong><small>Make your own tile</small></button></div></section>
+    <section className="action-section"><div className="action-label negative-label"><span className="label-line" />ZOMBIE SLIP-UPS <span className="xp-key">- XP</span></div><div className="action-grid negative-grid">{negatives.map((action) => <ActionTile key={action.id ?? action.title} action={action} onClick={onLog} onRequestDelete={action.id ? onRequestCustomActionDeletion : undefined} deletionPending={action.id ? pendingDeletionIds.has(action.id) : false} />)}</div></section>
+    <div className="below-grid"><section className="panel clean-day"><div className="panel-icon"><Shield size={19} /></div><div><span className="eyebrow">DAILY IGNITION</span><h3>Clean day shield</h3><p>Log 3 good actions with no slips to activate tomorrow.</p></div><div className="progress-ring"><strong>2/3</strong></div></section><section className="panel mini-feed"><div className="panel-title"><span className="eyebrow">RECENT MOVES</span><button onClick={onViewFeed}>View feed <ArrowUpRight size={14} /></button></div>{logsLoading ? <MiniFeedSkeleton /> : logs.slice(0, 3).map((log) => <MiniLog key={log.id} log={log} />)}</section></div>
   </div>;
 }
 
@@ -1139,9 +1482,11 @@ function MiniFeedSkeleton() {
   return <>{[1, 2, 3].map((item) => <div className="mini-log skeleton-log" key={item}><span className="skeleton skeleton-icon" /><div><span className="skeleton skeleton-line" /><span className="skeleton skeleton-line short" /></div></div>)}</>;
 }
 
-function ActionTile({ action, onClick }: { action: Action; onClick: (action: Action) => void }) {
+function ActionTile({ action, onClick, onRequestDelete, deletionPending = false }: { action: Action; onClick: (action: Action) => void; onRequestDelete?: (action: Action) => void; deletionPending?: boolean }) {
   const IconComponent = action.icon;
-  return <button className={`action-tile ${action.kind}`} onClick={() => onClick(action)}><span className="tile-icon"><IconComponent size={21} /></span><strong>{action.title}</strong><small>{action.detail}</small><b>{action.points > 0 ? '+' : ''}{action.points} XP</b></button>;
+  const tile = <button className={`action-tile ${action.kind}`} onClick={() => onClick(action)}><span className="tile-icon"><IconComponent size={21} /></span><strong>{action.title}</strong><small>{action.detail}</small><b>{action.points > 0 ? '+' : ''}{action.points} XP</b></button>;
+  if (!onRequestDelete) return tile;
+  return <div className="action-tile-wrap">{tile}<button type="button" className={`action-delete-request ${deletionPending ? 'is-pending' : ''}`} onClick={() => onRequestDelete(action)} disabled={deletionPending} aria-label={deletionPending ? `Waiting for approval to remove ${action.title}` : `Request removal of ${action.title}`} title={deletionPending ? 'Waiting for partner approval' : 'Request removal'}>{deletionPending ? <Check size={14} /> : <Trash2 size={14} />}</button></div>;
 }
 
 function MiniLog({ log }: { log: Log }) {
@@ -1201,17 +1546,38 @@ function StatsView({ logs, scores }: { logs: Log[]; scores: { you: number; maya:
   const topHabit = [...positiveCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'No data yet';
   const weakSpot = [...negativeCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'No slip-ups yet';
   const cleanDays = new Set(logs.filter((log) => log.points > 0 && log.loggedAt).map((log) => log.loggedAt?.slice(0, 10))).size;
-  const compareTotal = Math.max(scores.you + scores.maya, 1);
-  return <div className="subview"><div className="subview-heading"><div><span className="eyebrow">WEEKLY REPORT</span><h2>Know your patterns.</h2><p>No shame. Just useful evidence.</p></div><button className="outline-btn"><RotateCcw size={15} />This week</button></div><div className="stats-grid"><section className="panel stat-feature"><span className="eyebrow">NET XP COMPARISON</span><div className="big-compare"><div><strong>{scores.you}</strong><span>You</span></div><span>vs</span><div><strong>{scores.maya}</strong><span>Maya</span></div></div><div className="compare-bar"><span style={{ width: `${Math.max(0, Math.min(100, (scores.you / compareTotal) * 100))}%` }} /></div></section><section className="panel metric-card"><span className="metric-icon green"><Shield size={18} /></span><span className="eyebrow">CLEAN DAYS</span><strong>{cleanDays}</strong><p>Based on your logged activity</p></section><section className="panel metric-card"><span className="metric-icon amber"><Skull size={18} /></span><span className="eyebrow">ZOMBIE WEAKNESS</span><strong>{weakSpot}</strong><p>Most frequent slip-up</p></section><section className="panel heatmap-card"><span className="eyebrow">CONSISTENCY MAP</span><div className="heatmap">{Array.from({ length: 42 }, (_, index) => <i key={index} className={logs[index % Math.max(logs.length, 1)]?.points > 0 ? 'high' : index % 4 === 0 ? 'mid' : ''} />)}</div><div className="heatmap-label"><span>Less</span><span>More deliberate</span><strong>{topHabit}</strong></div></section></div></div>;
+  const compareTotal = Math.abs(scores.you) + Math.abs(scores.maya);
+  const compareWidth = compareTotal === 0 ? 50 : ((scores.you - scores.maya + compareTotal) / (2 * compareTotal)) * 100;
+  return <div className="subview"><div className="subview-heading"><div><span className="eyebrow">WEEKLY REPORT</span><h2>Know your patterns.</h2><p>No shame. Just useful evidence.</p></div><button className="outline-btn"><RotateCcw size={15} />This week</button></div><div className="stats-grid"><section className="panel stat-feature"><span className="eyebrow">NET XP COMPARISON</span><div className="big-compare"><div><strong>{scores.you}</strong><span>You</span></div><span>vs</span><div><strong>{scores.maya}</strong><span>Maya</span></div></div><div className="compare-bar"><span style={{ width: `${compareWidth}%` }} /></div></section><section className="panel metric-card"><span className="metric-icon green"><Shield size={18} /></span><span className="eyebrow">CLEAN DAYS</span><strong>{cleanDays}</strong><p>Based on your logged activity</p></section><section className="panel metric-card"><span className="metric-icon amber"><Skull size={18} /></span><span className="eyebrow">ZOMBIE WEAKNESS</span><strong>{weakSpot}</strong><p>Most frequent slip-up</p></section><section className="panel heatmap-card"><span className="eyebrow">CONSISTENCY MAP</span><div className="heatmap">{Array.from({ length: 42 }, (_, index) => <i key={index} className={logs[index % Math.max(logs.length, 1)]?.points > 0 ? 'high' : index % 4 === 0 ? 'mid' : ''} />)}</div><div className="heatmap-label"><span>Less</span><span>More deliberate</span><strong>{topHabit}</strong></div></section></div></div>;
 }
 
-function BottomDrawer({ action, logId, session, onUpdated, onClose }: { action: Action; logId: string; session: Session; onUpdated: (patch: Pick<Log, 'note' | 'proofUrl'>) => void; onClose: () => void }) {
+function BottomDrawer({ action, logId, session, onUpdated, onDelete, onClose }: { action: Action; logId: string; session: Session; onUpdated: (patch: Pick<Log, 'note' | 'proofUrl'>) => void; onDelete: (logId: string) => Promise<boolean>; onClose: () => void }) {
   const IconComponent = action.icon;
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState('');
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [isExiting, setIsExiting] = useState(false);
+  const closeStarted = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
+
+  const requestClose = () => {
+    if (closeStarted.current) return;
+    closeStarted.current = true;
+    setIsExiting(true);
+    window.setTimeout(onClose, 280);
+  };
+
+  const deleteLog = async () => {
+    setBusy(true);
+    const deleted = await onDelete(logId);
+    setBusy(false);
+    if (deleted) {
+      setConfirmingDelete(false);
+      requestClose();
+    }
+  };
 
   const saveNote = async () => {
     setBusy(true);
@@ -1276,7 +1642,29 @@ function BottomDrawer({ action, logId, session, onUpdated, onClose }: { action: 
     setStatus('Proof attached');
   };
 
-  return <div className="drawer"><div className={`drawer-icon ${action.kind}`}><IconComponent size={19} /></div><div className="drawer-copy"><strong>{action.title} logged <span className={action.kind === 'positive' ? 'gain' : 'loss'}>{action.points > 0 ? '+' : ''}{action.points} XP</span></strong><span>{status || 'Want to add context? Totally optional.'}</span></div>{noteOpen && <div className="drawer-note"><textarea value={note} onChange={(event) => setNote(event.target.value)} placeholder="Add a quick note…" autoFocus /><button onClick={saveNote} disabled={busy}>{busy ? 'Saving…' : 'Save note'}</button></div>}<button className="drawer-action" onClick={() => setNoteOpen(true)} disabled={busy}><Laptop size={15} />Note</button><button className="drawer-action" onClick={() => fileInput.current?.click()} disabled={busy}><Users size={15} />Proof</button><input ref={fileInput} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" onChange={uploadProof} /><button className="drawer-close" onClick={onClose} aria-label="Dismiss"><X size={16} /></button></div>;
+  return <>
+    <div className={`drawer ${isExiting ? 'is-exiting' : ''}`} role="dialog" aria-label="Review activity log">
+      <div className={`drawer-icon ${action.kind}`}><IconComponent size={19} /></div>
+      <div className="drawer-copy"><strong>{action.title} logged <span className={action.kind === 'positive' ? 'gain' : 'loss'}>{action.points > 0 ? '+' : ''}{action.points} XP</span></strong><span>{status || 'Add optional context, then confirm this log.'}</span></div>
+      {noteOpen && <div className="drawer-note"><textarea value={note} onChange={(event) => setNote(event.target.value)} placeholder="Add a quick note…" autoFocus /><button onClick={saveNote} disabled={busy}>{busy ? 'Saving…' : 'Save note'}</button></div>}
+      <button className="drawer-action" onClick={() => setNoteOpen(true)} disabled={busy}><Laptop size={15} />Note</button>
+      <button className="drawer-action" onClick={() => fileInput.current?.click()} disabled={busy}><Users size={15} />Proof</button>
+      <input ref={fileInput} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" onChange={uploadProof} />
+      <button className="drawer-action drawer-delete" onClick={() => setConfirmingDelete(true)} disabled={busy || isExiting}><Trash2 size={14} />Delete</button>
+      <button className="drawer-confirm" onClick={requestClose} disabled={busy || noteOpen || isExiting}><Check size={15} />{noteOpen ? 'Save note first' : 'Confirm log'}</button>
+    </div>
+    {confirmingDelete && <div className="delete-confirm-backdrop" onClick={() => !busy && setConfirmingDelete(false)}>
+      <section className="delete-confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-log-title" onClick={(event) => event.stopPropagation()}>
+        <div className="delete-confirm-icon"><Trash2 size={18} /></div>
+        <h2 id="delete-log-title">Delete this log?</h2>
+        <p>This activity and its attached proof will be removed.</p>
+        <div className="delete-confirm-actions">
+          <button type="button" className="outline-btn" onClick={() => setConfirmingDelete(false)} disabled={busy}>Keep log</button>
+          <button type="button" className="delete-confirm-submit" onClick={deleteLog} disabled={busy}>{busy ? 'Deleting…' : 'Delete log'}</button>
+        </div>
+      </section>
+    </div>}
+  </>;
 }
 
 export default App;
